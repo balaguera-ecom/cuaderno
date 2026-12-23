@@ -1,0 +1,1080 @@
+/* La hoja: dibuja con el Pencil, ignora la palma, hace zoom y mueve con los dedos.
+   Lo ya escrito se guarda en baldosas de 512 px: moverse o hacer zoom solo recoloca imágenes. */
+import { PENS, DESK, PAPER_BG, NOTE_COLORS, COLORS, drawPaper, drawItem, drawStroke, ordered, itemBox, boxHit, unionBox, strokeBox, strokePad, arrowEnds, contentBox, PI2 } from './ink.js';
+import { recognize, lineP } from './shapes.js';
+import { touchDoc, uid, on as onStore, addImage } from './store.js';
+
+const TILE = 512, GAP = 48, MAXT = 96, PALM = 90;
+export const diag = { pen: 0, cancel: 0, palm: 0, gest: 0, hover: false, pr: 0, co: false, np: false, tw: null, pinch: 0, rate: 0 };
+
+const cen = p => { let x = 0, y = 0; for (const q of p) { x += q.x; y += q.y; } return { x: x / p.length, y: y / p.length }; };
+const spread = p => p.length > 1 ? Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) : 0;
+function segD2(px, py, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], L = dx * dx + dy * dy;
+  let t = L ? ((px - a[0]) * dx + (py - a[1]) * dy) / L : 0; t = Math.max(0, Math.min(1, t));
+  const x = a[0] + t * dx - px, y = a[1] + t * dy - py; return x * x + y * y;
+}
+function inPoly(x, y, P) {
+  let ins = false;
+  for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+    const a = P[i], b = P[j];
+    if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1] || 1e-9) + a[0]) ins = !ins;
+  }
+  return ins;
+}
+const isObj = it => it.k === 'note' || it.k === 'img' || it.k === 'frame';
+
+export class Surface {
+  constructor(host, o) {
+    this.host = host; this.o = o; this.mode = o.mode; this.tools = o.tools;
+    host.classList.add('stage');
+    this.cv = {};
+    for (const k of ['ink', 'sel', 'live', 'pred']) { const c = document.createElement('canvas'); c.className = 'cv cv-' + k; host.appendChild(c); this.cv[k] = c; }
+    this.ink = this.cv.ink.getContext('2d', { alpha: false });
+    this.sel = this.cv.sel.getContext('2d');
+    this.live = this.cv.live.getContext('2d', { desynchronized: true });
+    this.pred = this.cv.pred.getContext('2d', { desynchronized: true });
+    this.menu = document.createElement('div'); this.menu.className = 'selmenu'; this.menu.hidden = true; host.appendChild(this.menu);
+    if (this.mode === 'board') {
+      this.mm = document.createElement('canvas'); this.mm.className = 'minimap'; this.mm.hidden = true; host.appendChild(this.mm);
+      this.mmCtx = this.mm.getContext('2d');
+    }
+    this.v = { s: 1, x: 0, y: 0 }; this.W = 0; this.H = 0; this.DPR = 1;
+    this.tiles = new Map(); this.old = new Map(); this.oldTw = 0; this.rs = 0; this.frameNo = 0; this.pool = [];
+    this.hist = { u: [], r: [] }; this.selection = null; this.hidden = new Set();
+    this.touches = new Map(); this.penDown = false; this.penUpAt = -1e9; this.evr = { t: 0, dt: 16 }; this.recent = [];
+    this.act = null; this.gesture = null; this.panning = null;
+    this.sheets = [];
+    this.setSheets(o.sheets || [], true);
+    this._bind();
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(host);
+    this.offImg = onStore('image', id => this._imgLoaded(id));
+    this.resize(true);
+  }
+  destroy() {
+    this.dead = true;
+    this.ro.disconnect(); this.offImg();
+    for (const [t, ev, fn, opt] of this._ls || []) t.removeEventListener(ev, fn, opt);
+    cancelAnimationFrame(this.raf); this._stopInertia(); clearTimeout(this.holdT); clearTimeout(this._st); clearTimeout(this._mmT);
+    this.tiles.clear(); this.old.clear(); this.pool = [];
+    this.host.replaceChildren();
+  }
+
+  /* ---------- hojas ---------- */
+  setSheets(list, quiet) {
+    let y = 0;
+    this.sheets = list.map(s => {
+      const d = s.doc;
+      const sh = this.mode === 'board'
+        ? { id: s.id, doc: d, x: 0, y: 0, w: Infinity, h: Infinity, paper: d.paper || 'puntos' }
+        : { id: s.id, doc: d, x: 0, y, w: d.w || 1000, h: d.h || 1414, paper: d.paper || 'lineas', tpl: d.tpl || null, header: s.header, sub: s.sub };
+      if (this.mode !== 'board') y += sh.h + GAP;
+      this._refresh(sh);
+      return sh;
+    });
+    this.totalH = Math.max(0, y - GAP);
+    if (!quiet) { this.clamp(); this.invalidateAll(); }
+  }
+  addSheet(s) {
+    const list = this.sheets.map(sh => ({ id: sh.id, doc: sh.doc, header: sh.header, sub: sh.sub }));
+    list.push(s); this.setSheets(list);
+  }
+  refreshSheet(id) { const sh = this.sheets.find(s => s.id === id); if (sh) { sh.paper = sh.doc.paper || sh.paper; sh.tpl = sh.doc.tpl || null; this._refresh(sh); this.invalidateAll(); } }
+  _refresh(sh) {
+    sh.ord = ordered(sh.doc.items);
+    sh.lookup = new Map();
+    for (const it of sh.doc.items) if (isObj(it)) sh.lookup.set(it.id, it);
+  }
+  fitScale() { return this.mode === 'board' ? 1 : Math.max(.2, (this.W - 24) / 1000); }
+  toWorld(px, py) { return [(px - this.v.x) / this.v.s, (py - this.v.y) / this.v.s]; }
+  sheetAt(wx, wy) {
+    if (this.mode === 'board') return this.sheets[0];
+    for (const sh of this.sheets) if (wx >= sh.x && wx <= sh.x + sh.w && wy >= sh.y && wy <= sh.y + sh.h) return sh;
+    return null;
+  }
+  currentSheet() {
+    if (this.mode === 'board' || !this.sheets.length) return 0;
+    const [, wy] = this.toWorld(this.W / 2, this.H * .4);
+    let best = 0;
+    this.sheets.forEach((sh, i) => { if (wy >= sh.y - GAP) best = i; });
+    return best;
+  }
+  scrollToSheet(i, anim) {
+    const sh = this.sheets[i]; if (!sh) return;
+    const ty = 16 - sh.y * this.v.s;
+    if (anim) this._animTo({ s: this.v.s, x: this.v.x, y: ty }); else { this.v.y = ty; this.clamp(); this._viewChanged(); }
+  }
+
+  /* ---------- vista ---------- */
+  clamp() {
+    if (this.mode === 'board' || !this.W) return;
+    const v = this.v, f = this.fitScale();
+    v.s = Math.max(f * .5, Math.min(f * 5, v.s));
+    const cw = 1000 * v.s;
+    if (cw <= this.W) v.x = (this.W - cw) / 2; else v.x = Math.min(12, Math.max(this.W - cw - 12, v.x));
+    const th = this.totalH * v.s, top = 16, bottom = this.H - th - this.H * .3;
+    v.y = Math.min(top, Math.max(Math.min(top, bottom), v.y));
+  }
+  zoomAt(px, py, k) {
+    const v = this.v, lo = this.mode === 'board' ? .1 : this.fitScale() * .5, hi = this.mode === 'board' ? 8 : this.fitScale() * 5;
+    const ns = Math.max(lo, Math.min(hi, v.s * k)), kk = ns / v.s;
+    v.x = px - (px - v.x) * kk; v.y = py - (py - v.y) * kk; v.s = ns;
+    this.clamp(); this._viewChanged();
+  }
+  zoomBy(k) { this.zoomAt(this.W / 2, this.H / 2, k); this._viewSaved(); }
+  zoomPct() { return Math.round(this.v.s / this.fitScale() * 100); }
+  fit(anim = true) {
+    let t;
+    if (this.mode === 'board') {
+      const b = contentBox(this.sheets[0].doc);
+      if (!b) t = { s: 1, x: 40, y: 40 };
+      else {
+        const m = 60, s = Math.max(.1, Math.min(1.5, Math.min((this.W - m * 2) / (b[2] - b[0]), (this.H - m * 2) / (b[3] - b[1]))));
+        t = { s, x: (this.W - (b[2] - b[0]) * s) / 2 - b[0] * s, y: (this.H - (b[3] - b[1]) * s) / 2 - b[1] * s };
+      }
+    } else {
+      const s = this.fitScale(), i = this.currentSheet(), sh = this.sheets[i];
+      t = { s, x: (this.W - 1000 * s) / 2, y: sh ? 16 - sh.y * s : 16 };
+    }
+    if (anim) this._animTo(t); else { Object.assign(this.v, t); this.clamp(); this._viewChanged(); }
+  }
+  flyTo(box) {
+    const m = 50, s = Math.max(.1, Math.min(3, Math.min((this.W - m * 2) / (box[2] - box[0]), (this.H - m * 2) / (box[3] - box[1]))));
+    this._animTo({ s, x: (this.W - (box[2] - box[0]) * s) / 2 - box[0] * s, y: (this.H - (box[3] - box[1]) * s) / 2 - box[1] * s });
+  }
+  _animTo(t) {
+    this._stopInertia();
+    const f = { ...this.v }, t0 = performance.now(), D = 320;
+    const step = () => {
+      const k = Math.min(1, (performance.now() - t0) / D), e = 1 - Math.pow(1 - k, 3);
+      this.v.s = f.s + (t.s - f.s) * e; this.v.x = f.x + (t.x - f.x) * e; this.v.y = f.y + (t.y - f.y) * e;
+      if (k >= 1) this.clamp();
+      this._viewChanged();
+      if (k < 1) this.inert = requestAnimationFrame(step); else { this.inert = 0; this._viewSaved(); }
+    };
+    this.inert = requestAnimationFrame(step);
+  }
+  _viewChanged() {
+    this._schedule();
+    clearTimeout(this._st);
+    if (Math.abs(this.v.s - this.rs) > 1e-9) this._st = setTimeout(() => this._rescale(), 170);
+    this.o.onZoom && this.o.onZoom(this.zoomPct());
+    if (this.o.onScroll && this.mode !== 'board') { const i = this.currentSheet(); if (i !== this._lastSheet) { this._lastSheet = i; this.o.onScroll(i); } }
+  }
+  _viewSaved() { this.o.onView && this.o.onView({ ...this.v }); }
+  resize(first) {
+    const r = this.host.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const D = Math.min(devicePixelRatio || 1, 2), prevW = this.W, prevS = this.fitScale();
+    const dprChanged = D !== this.DPR;
+    this.W = r.width; this.H = r.height; this.DPR = D; this.R = null;
+    for (const c of Object.values(this.cv)) { c.width = Math.round(this.W * D); c.height = Math.round(this.H * D); c.style.width = this.W + 'px'; c.style.height = this.H + 'px'; }
+    if (first || !prevW) {
+      if (this.o.view && this.o.view.s) Object.assign(this.v, this.o.view);
+      else if (this.mode === 'board') this.fit(false);
+      else { const s = this.fitScale(); Object.assign(this.v, { s, x: (this.W - 1000 * s) / 2, y: 16 }); if (this.o.startSheet) this.v.y = 16 - (this.sheets[this.o.startSheet]?.y || 0) * s; }
+    } else if (this.mode !== 'board' && prevW !== this.W) {
+      const rel = this.v.s / prevS; this.v.s = rel * this.fitScale();
+    }
+    this.clamp();
+    if (first || dprChanged) { this._clearTiles(); this.rs = this.v.s; }
+    else if (Math.abs(this.v.s - this.rs) > 1e-9) this._rescale(true);
+    this._mmSoon();
+    this._schedule();
+  }
+
+  /* ---------- baldosas ---------- */
+  _tw(rs = this.rs) { return TILE / (rs * this.DPR); }
+  _clearTiles() { for (const t of this.tiles.values()) this._free(t); for (const t of this.old.values()) this._free(t); this.tiles.clear(); this.old.clear(); }
+  _free(t) { if (this.pool.length < 24) this.pool.push(t.cv); }
+  _dropOld() { for (const t of this.old.values()) this._free(t); this.old.clear(); }
+  _rescale(force) {
+    if (!force && this.gesture && this._good().length >= 2) { this._st = setTimeout(() => this._rescale(), 170); return; }
+    if (Math.abs(this.v.s - this.rs) < 1e-9) return;
+    this._dropOld(); this.old = this.tiles; this.oldTw = this._tw(); this.tiles = new Map(); this.rs = this.v.s;
+    this._schedule();
+  }
+  invalidateAll() { this._clearTiles(); this.rs = this.v.s || this.rs; this.sync = true; this._schedule(); this._mmSoon(); }
+  _imgLoaded(id) {
+    for (const sh of this.sheets) for (const it of sh.doc.items) if (it.k === 'img' && it.f === id) this.invalidate(sh, itemBox(it, sh.lookup));
+  }
+  invalidate(sh, box, onlyOld) {
+    if (!box) return;
+    const p = 6, B = [box[0] + sh.x - p, box[1] + sh.y - p, box[2] + sh.x + p, box[3] + sh.y + p];
+    for (const [map, tw] of onlyOld ? [[this.old, this.oldTw]] : [[this.tiles, this._tw()], [this.old, this.oldTw]]) {
+      if (!tw) continue;
+      for (const key of [...map.keys()]) {
+        const [i, j] = key.split(',').map(Number);
+        if (B[0] < (i + 1) * tw && B[2] > i * tw && B[1] < (j + 1) * tw && B[3] > j * tw) { this._free(map.get(key)); map.delete(key); }
+      }
+    }
+    this.sync = true; this._schedule(); this._mmSoon();
+  }
+  _newTile(i, j) {
+    const cv = this.pool.pop() || document.createElement('canvas');
+    cv.width = TILE; cv.height = TILE;
+    const t = { cv, used: this.frameNo };
+    this._renderTile(i, j, cv.getContext('2d'));
+    this.tiles.set(i + ',' + j, t);
+    return t;
+  }
+  _renderTile(i, j, c) {
+    const rs = this.rs, D = this.DPR, tw = this._tw();
+    const R = [i * tw, j * tw, (i + 1) * tw, (j + 1) * tw];
+    c.setTransform(rs * D, 0, 0, rs * D, -i * TILE, -j * TILE);
+    c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+    if (this.mode !== 'board') { c.fillStyle = DESK; c.fillRect(R[0], R[1], tw, tw); }
+    for (const sh of this.sheets) {
+      if (this.mode !== 'board' && !(R[0] < sh.x + sh.w + 8 && R[2] > sh.x - 8 && R[1] < sh.y + sh.h + 8 && R[3] > sh.y - 8)) continue;
+      drawPaper(c, sh, R, rs);
+      c.save();
+      if (this.mode !== 'board') { c.beginPath(); c.rect(sh.x, sh.y, sh.w, sh.h); c.clip(); }
+      c.translate(sh.x, sh.y);
+      const L = [R[0] - sh.x, R[1] - sh.y, R[2] - sh.x, R[3] - sh.y];
+      const fast = rs < .3;
+      for (const it of sh.ord) {
+        if (this.hidden.size && (this.hidden.has(it.id))) continue;
+        if (boxHit(itemBox(it, sh.lookup), L)) drawItem(c, it, sh.lookup, rs, fast);
+      }
+      c.restore();
+    }
+  }
+  _paintOnTiles(sh, it) {
+    const tw = this._tw(), b = itemBox(it, sh.lookup), B = [b[0] + sh.x, b[1] + sh.y, b[2] + sh.x, b[3] + sh.y];
+    for (const [key, t] of this.tiles) {
+      const [i, j] = key.split(',').map(Number);
+      if (!(B[0] < (i + 1) * tw && B[2] > i * tw && B[1] < (j + 1) * tw && B[3] > j * tw)) continue;
+      const c = t.cv.getContext('2d');
+      c.save(); c.setTransform(this.rs * this.DPR, 0, 0, this.rs * this.DPR, -i * TILE, -j * TILE);
+      if (this.mode !== 'board') { c.beginPath(); c.rect(sh.x, sh.y, sh.w, sh.h); c.clip(); }
+      c.translate(sh.x, sh.y); drawItem(c, it, sh.lookup, this.rs); c.restore();
+    }
+    if (this.old.size) this.invalidate(sh, b, true);
+    this._mmSoon();
+  }
+  _schedule() { if (!this.raf && !this.dead) this.raf = requestAnimationFrame(() => this._frame()); }
+  _frame() {
+    this.raf = 0; if (this.dead || !this.W) return;
+    this.frameNo++;
+    const c = this.ink, D = this.DPR, v = this.v, W = this.W, H = this.H;
+    if (!this.rs) this.rs = v.s;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.fillStyle = this.mode === 'board' ? PAPER_BG : DESK; c.fillRect(0, 0, c.canvas.width, c.canvas.height);
+    if (this.old.size) {
+      const ow = this.oldTw;
+      for (const [key, t] of this.old) {
+        const [i, j] = key.split(',').map(Number);
+        const x = (i * ow * v.s + v.x) * D, y = (j * ow * v.s + v.y) * D, s = ow * v.s * D;
+        if (x > c.canvas.width || y > c.canvas.height || x + s < 0 || y + s < 0) continue;
+        c.drawImage(t.cv, x, y, s, s);
+      }
+    }
+    const tw = this._tw(), k = v.s / this.rs, exact = Math.abs(k - 1) < 1e-6;
+    const i0 = Math.floor(-v.x / v.s / tw), i1 = Math.floor((W - v.x) / v.s / tw), j0 = Math.floor(-v.y / v.s / tw), j1 = Math.floor((H - v.y) / v.s / tw);
+    const want = [];
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) want.push([i, j]);
+    const ci = (i0 + i1) / 2, cj = (j0 + j1) / 2;
+    want.sort((a, b) => Math.hypot(a[0] - ci, a[1] - cj) - Math.hypot(b[0] - ci, b[1] - cj));
+    const t0 = performance.now(), budget = this.sync ? 1e9 : 10;
+    let missing = 0;
+    for (const [i, j] of want) {
+      let t = this.tiles.get(i + ',' + j);
+      if (!t) { if (performance.now() - t0 < budget) t = this._newTile(i, j); else { missing++; continue; } }
+      t.used = this.frameNo;
+      let x, y, s;
+      if (exact) { x = i * TILE + Math.round(v.x * D); y = j * TILE + Math.round(v.y * D); s = TILE; }
+      else { x = (i * tw * v.s + v.x) * D; y = (j * tw * v.s + v.y) * D; s = tw * v.s * D; }
+      c.drawImage(t.cv, x, y, s, s);
+    }
+    this.sync = false;
+    if (!missing && this.old.size && exact) this._dropOld();
+    if (missing) this._schedule();
+    if (this.tiles.size > MAXT) {
+      const l = [...this.tiles.entries()].filter(([, t]) => t.used !== this.frameNo).sort((a, b) => a[1].used - b[1].used);
+      for (let n = this.tiles.size - MAXT, q = 0; n > 0 && q < l.length; n--, q++) { this._free(l[q][1]); this.tiles.delete(l[q][0]); }
+    }
+    this._drawSelection();
+    if (this.mm) this._mmDraw();
+  }
+  _clear(c) { c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, c.canvas.width, c.canvas.height); }
+  /* mismo redondeo que las baldosas: lo que se dibuja en vivo cae en el mismo píxel al guardarse */
+  _setT(c, sh) { const v = this.v, D = this.DPR; c.setTransform(D * v.s, 0, 0, D * v.s, Math.round(D * v.x) + D * sh.x * v.s, Math.round(D * v.y) + D * sh.y * v.s); }
+  _clip(c, sh) { if (this.mode !== 'board') { c.beginPath(); c.rect(0, 0, sh.w, sh.h); c.clip(); } }
+
+  /* ---------- historial ---------- */
+  _diff(before, after) {
+    const A = new Set(after), B = new Set(before), rem = [], add = [];
+    before.forEach((it, i) => { if (!A.has(it)) rem.push({ it, i }); });
+    after.forEach((it, i) => { if (!B.has(it)) add.push({ it, i }); });
+    return { rem, add };
+  }
+  _record(sh, before, opts = {}) {
+    const d = this._diff(before, sh.doc.items);
+    if (!d.rem.length && !d.add.length) return null;
+    d.sh = sh;
+    this.hist.u.push(d); this.hist.r = [];
+    if (this.hist.u.length > 300) this.hist.u.shift();
+    this._changed(sh, d, opts);
+    return d;
+  }
+  _changed(sh, d, opts = {}) {
+    const oldLookup = sh.lookup;
+    this._refresh(sh);
+    if (opts.fast) { for (const a of d.add) this._paintOnTiles(sh, a.it); cancelAnimationFrame(this.raf); this.raf = 0; this._frame(); }
+    else if (!opts.skip) {
+      const boxes = [];
+      for (const x of d.rem) boxes.push(itemBox(x.it, oldLookup));
+      for (const x of d.add) boxes.push(itemBox(x.it, sh.lookup));
+      const moved = new Set([...d.rem, ...d.add].filter(x => isObj(x.it)).map(x => x.it.id));
+      if (moved.size) for (const it of sh.doc.items) if (it.k === 'arrow' && (moved.has(it.a.o) || moved.has(it.b.o))) { boxes.push(itemBox(it, oldLookup), itemBox(it, sh.lookup)); }
+      this.invalidate(sh, unionBox(boxes));
+    }
+    touchDoc(sh.doc);
+    this.o.onChange && this.o.onChange(sh.doc);
+    this._updUndo();
+  }
+  _updUndo() { this.o.onHistory && this.o.onHistory(this.hist.u.length > 0, this.hist.r.length > 0); }
+  undo() {
+    if (this.act) return;
+    const d = this.hist.u.pop(); if (!d) return;
+    const D = d.sh.doc.items;
+    for (const a of d.add) { const j = D.indexOf(a.it); if (j >= 0) D.splice(j, 1); }
+    for (const r of d.rem) D.splice(Math.min(r.i, D.length), 0, r.it);
+    this.hist.r.push(d); this.clearSelection();
+    this._changed(d.sh, { rem: d.add, add: d.rem });
+    this.o.toast && this.o.toast('Deshecho');
+  }
+  redo() {
+    if (this.act) return;
+    const d = this.hist.r.pop(); if (!d) return;
+    const D = d.sh.doc.items;
+    for (const r of d.rem) { const j = D.indexOf(r.it); if (j >= 0) D.splice(j, 1); }
+    for (const a of d.add) D.splice(Math.min(a.i, D.length), 0, a.it);
+    this.hist.u.push(d); this.clearSelection();
+    this._changed(d.sh, d);
+    this.o.toast && this.o.toast('Rehecho');
+  }
+  canUndo() { return this.hist.u.length > 0; }
+
+  /* ---------- entrada ---------- */
+  _bind() {
+    const h = this.host, ls = this._ls = [];
+    const add = (t, ev, fn, opt) => { t.addEventListener(ev, fn, opt); ls.push([t, ev, fn, opt]); };
+    const onUI = e => e.target.closest && e.target.closest('.selmenu,.minimap');
+    for (const k of ['touchstart', 'touchmove']) add(h, k, e => { if (!onUI(e) && e.cancelable) e.preventDefault(); }, { passive: false });
+    add(h, 'pointerdown', e => { if (onUI(e)) return; this._down(e); });
+    add(h, 'pointermove', e => this._move(e));
+    add(h, 'pointerup', e => this._up(e));
+    add(h, 'pointercancel', e => this._cancel(e));
+    add(h, 'pointerleave', e => { if (e.pointerType === 'pen' && !this.penDown) this._clear(this.pred); });
+    add(h, 'wheel', e => this._wheel(e), { passive: false });
+    add(h, 'contextmenu', e => e.preventDefault());
+    add(window, 'scroll', () => { this.R = null; }, { passive: true });
+    if (this.mm) {
+      const nav = e => { e.stopPropagation(); e.preventDefault(); const r = this.mm.getBoundingClientRect(); const m = this._mmMap; if (!m) return; const wx = m.b[0] + (e.clientX - r.left) / m.k, wy = m.b[1] + (e.clientY - r.top) / m.k; this.v.x = this.W / 2 - wx * this.v.s; this.v.y = this.H / 2 - wy * this.v.s; this._viewChanged(); };
+      add(this.mm, 'pointerdown', e => { this._mmDrag = true; try { this.mm.setPointerCapture(e.pointerId); } catch (x) {} nav(e); });
+      add(this.mm, 'pointermove', e => { if (this._mmDrag) nav(e); });
+      add(this.mm, 'pointerup', e => { this._mmDrag = false; this._viewSaved(); e.stopPropagation(); });
+    }
+  }
+  local(e) { const r = this.R || (this.R = this.host.getBoundingClientRect()); return [e.clientX - r.left, e.clientY - r.top]; }
+  _evs(e) { if (typeof e.getCoalescedEvents === 'function') { const l = e.getCoalescedEvents(); if (l && l.length) { diag.co = true; return l; } } return [e]; }
+  _isPalm(e) { const w = Math.max(e.width || 0, e.height || 0); diag.tw = Math.round(w); return this.penDown || performance.now() - this.penUpAt < 500 || w >= PALM; }
+  _good() { return [...this.touches.values()].filter(t => !t.palm); }
+
+  _down(e) {
+    this.R = null; this._stopInertia();
+    const T = this.tools;
+    if (e.pointerType === 'pen') {
+      e.preventDefault(); diag.pen++;
+      if (!T.penOnly && !T.fingerDraw) { T.penOnly = true; this.o.onPenOnly && this.o.onPenOnly(true); }
+      this.penDown = true;
+      for (const t of this.touches.values()) t.palm = true;
+      this._cancelLong(); this._dropGesture();
+      if (this.act && this.act.pid !== e.pointerId) { this.act.touch ? this._abort() : this._finish(); }
+      this.panning = null;
+      try { this.host.setPointerCapture(e.pointerId); } catch (x) {}
+      this._start(e); return;
+    }
+    if (e.pointerType === 'touch') {
+      const palm = this._isPalm(e);
+      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, palm });
+      try { this.host.setPointerCapture(e.pointerId); } catch (x) {}
+      if (palm) { diag.palm++; return; }
+      if (this.gesture) this.gesture.add = performance.now();
+      const g = this._good();
+      if (g.length >= 2) { if (this.act && this.act.touch) this._abort(); this._cancelLong(); this._gStart(); return; }
+      if (T.penOnly || T.tool === 'mano') { this._gStart(); this._armLong(e); return; }
+      if (this.act) return;
+      this._start(e); if (this.act) this.act.touch = true;
+      return;
+    }
+    if (e.button === 1 || (T.tool === 'mano' && e.button === 0)) {
+      this.panning = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      try { this.host.setPointerCapture(e.pointerId); } catch (x) {}
+      e.preventDefault(); return;
+    }
+    if (e.button !== 0) return;
+    if (this.act) this._finish();
+    try { this.host.setPointerCapture(e.pointerId); } catch (x) {}
+    this._start(e);
+  }
+  _start(e) {
+    const [sx, sy] = this.local(e), [wx, wy] = this.toWorld(sx, sy), T = this.tools, tool = T.tool;
+    this._clear(this.pred);
+    if (this.selection) {
+      const hit = this._selHit(sx, sy);
+      if (hit) { this._beginDrag(e, hit); return; }
+      this.clearSelection();
+    }
+    if (tool === 'mano') { this.panning = { x: e.clientX, y: e.clientY, id: e.pointerId }; return; }
+    const sh = this.sheetAt(wx, wy); if (!sh) return;
+    const lx = wx - sh.x, ly = wy - sh.y;
+    if (PENS.includes(tool)) return this._beginStroke(e, sh, lx, ly);
+    if (tool === 'goma') return this._beginErase(e, sh);
+    if (tool === 'lazo') return this._beginLasso(e, sh, lx, ly);
+    if (this.mode === 'board') {
+      if (tool === 'nota') return this._beginCreate(e, sh, 'note', lx, ly);
+      if (tool === 'zona') return this._beginCreate(e, sh, 'frame', lx, ly);
+      if (tool === 'flecha') return this._beginArrow(e, sh, lx, ly);
+    }
+  }
+  _move(e) {
+    if (e.pointerType === 'pen' && !this.penDown && !e.buttons) { this._hover(e); return; }
+    if (e.pointerType === 'touch') {
+      const t = this.touches.get(e.pointerId);
+      if (t) {
+        t.x = e.clientX; t.y = e.clientY;
+        if (t.palm) return;
+        if (this.long && this.long.pid === e.pointerId && Math.hypot(t.x - t.x0, t.y - t.y0) > 9) this._cancelLong();
+        if (this.gesture) { this._gMove(); return; }
+      }
+    }
+    if (this.panning) {
+      if (e.pointerId !== this.panning.id) return;
+      this.v.x += e.clientX - this.panning.x; this.v.y += e.clientY - this.panning.y;
+      this.panning.x = e.clientX; this.panning.y = e.clientY;
+      this.clamp(); this._viewChanged(); return;
+    }
+    const a = this.act; if (!a || e.pointerId !== a.pid) return;
+    switch (a.type) {
+      case 'stroke': this._moveStroke(e); break;
+      case 'erase': this._eraseAt(e); break;
+      case 'lasso': this._moveLasso(e); break;
+      case 'drag': this._moveDrag(e); break;
+      case 'create': this._moveCreate(e); break;
+      case 'arrow': this._moveArrow(e); break;
+    }
+  }
+  _up(e) {
+    if (e.pointerType === 'touch') {
+      const t = this.touches.get(e.pointerId); this.touches.delete(e.pointerId);
+      if (this.long && this.long.pid === e.pointerId) this._cancelLong();
+      const a = this.act;
+      if (a && a.touch && a.pid === e.pointerId) { this._finish(); return; }
+      if (t && !t.palm && this.gesture) {
+        if (!this._good().length) {
+          const g = this.gesture; this.gesture = null;
+          if (this._tapOk(g)) { diag.gest++; if (g.n === 2) this.undo(); else if (g.n >= 3) this.redo(); else this._tap(e); }
+          else if (g.n === 1) this._inertia(g);
+          this._viewSaved();
+        } else this._gStart();
+      }
+      return;
+    }
+    if (e.pointerType === 'pen') { this.penDown = false; this.penUpAt = performance.now(); }
+    if (this.panning && e.pointerId === this.panning.id) { this.panning = null; this._viewSaved(); return; }
+    if (this.act && this.act.pid === e.pointerId) this._finish();
+  }
+  _cancel(e) {
+    if (e.pointerType === 'touch') {
+      this.touches.delete(e.pointerId);
+      if (this.long && this.long.pid === e.pointerId) this._cancelLong();
+      const a = this.act; if (a && a.touch && a.pid === e.pointerId) this._abort();
+      if (!this._good().length) this.gesture = null;
+      return;
+    }
+    diag.cancel++; this._up(e);
+  }
+  _wheel(e) {
+    e.preventDefault(); this._stopInertia();
+    if (e.ctrlKey || e.metaKey) { const [px, py] = this.local(e); this.zoomAt(px, py, Math.exp(-e.deltaY * .01)); }
+    else { this.v.x -= e.deltaX; this.v.y -= e.deltaY; this.clamp(); this._viewChanged(); }
+    clearTimeout(this._wt); this._wt = setTimeout(() => this._viewSaved(), 400);
+  }
+  _finish() {
+    const a = this.act; if (!a) return;
+    switch (a.type) {
+      case 'stroke': this._endStroke(); break;
+      case 'erase': this._endErase(); break;
+      case 'lasso': this._endLasso(); break;
+      case 'drag': this._endDrag(); break;
+      case 'create': this._endCreate(); break;
+      case 'arrow': this._endArrow(); break;
+      default: this.act = null;
+    }
+  }
+  _abort() {
+    const a = this.act; if (!a) return;
+    clearTimeout(this.holdT); this.act = null;
+    this._clear(this.live); this._clear(this.pred);
+    if (a.type === 'erase') { const D = a.sh.doc.items; D.splice(0, D.length, ...a.before); this._refresh(a.sh); this.invalidateAll(); }
+    if (a.type === 'drag') { this.hidden = new Set(); this.invalidateAll(); }
+  }
+
+  /* gestos con los dedos */
+  _gStart() {
+    const p = this._good(); if (!p.length) { this.gesture = null; return; }
+    const now = performance.now();
+    if (!this.gesture) this.gesture = { t: now, add: now, n: 0, moved: 0, v0: { ...this.v }, hist: [] };
+    this.gesture.n = Math.max(this.gesture.n, p.length);
+    this.gesture.c = cen(p); this.gesture.d = spread(p); this.gesture.nf = p.length;
+  }
+  _gMove() {
+    if (this.penDown || !this.gesture) return;
+    const p = this._good(); if (!p.length) return;
+    const g = this.gesture;
+    if (p.length !== g.nf) { this._gStart(); return; }
+    const c = cen(p), d = spread(p), dx = c.x - g.c.x, dy = c.y - g.c.y;
+    g.moved += Math.hypot(dx, dy) + (d && g.d ? Math.abs(d - g.d) : 0);
+    this.v.x += dx; this.v.y += dy;
+    if (p.length >= 2 && d && g.d) { const r = this.R || (this.R = this.host.getBoundingClientRect()); this.zoomAt(c.x - r.left, c.y - r.top, d / g.d); diag.pinch++; }
+    else { this.clamp(); this._viewChanged(); }
+    g.hist.push([performance.now(), c.x, c.y]); if (g.hist.length > 6) g.hist.shift();
+    g.c = c; g.d = d;
+  }
+  _dropGesture() {
+    const g = this.gesture; if (!g) return;
+    const dt = performance.now() - g.t;
+    if (dt < 450 || (g.n === 1 && dt < 1200)) { Object.assign(this.v, g.v0); this.clamp(); this._viewChanged(); }
+    this.gesture = null;
+  }
+  _tapOk(g) { const now = performance.now(); return now - g.t < 300 && g.moved < 12 && g.add - g.t < 160 && !this.penDown && now - this.penUpAt > 800; }
+  _tap(e) { if (this.selection) { const [sx, sy] = this.local(e); if (!this._selHit(sx, sy)) this.clearSelection(); } }
+  _inertia(g) {
+    const h = g.hist; if (h.length < 2) return;
+    const a = h[0], b = h[h.length - 1], dt = b[0] - a[0];
+    if (dt <= 0 || performance.now() - b[0] > 90) return;
+    let vx = (b[1] - a[1]) / dt, vy = (b[2] - a[2]) / dt;
+    if (Math.hypot(vx, vy) < .2) return;
+    let last = performance.now();
+    const step = () => {
+      const now = performance.now(), d = Math.min(34, now - last); last = now;
+      this.v.x += vx * d; this.v.y += vy * d;
+      const f = Math.pow(.9965, d); vx *= f; vy *= f;
+      this.clamp(); this._viewChanged();
+      if (Math.hypot(vx, vy) > .02) this.inert = requestAnimationFrame(step); else { this.inert = 0; this._viewSaved(); }
+    };
+    this.inert = requestAnimationFrame(step);
+  }
+  _stopInertia() { if (this.inert) { cancelAnimationFrame(this.inert); this.inert = 0; } }
+  /* mantener el dedo quieto sobre una nota, foto o zona: la levanta para moverla */
+  _armLong(e) {
+    const [sx, sy] = this.local(e), [wx, wy] = this.toWorld(sx, sy), sh = this.sheetAt(wx, wy);
+    if (!sh) return;
+    const o = this._objAt(sh, wx - sh.x, wy - sh.y, true); if (!o) return;
+    const pid = e.pointerId;
+    this.long = { pid, t: setTimeout(() => {
+      const t = this.touches.get(pid);
+      if (!t || this._good().length !== 1 || this.penDown) return;
+      this.long = null; this.gesture = null;
+      this.setSelection(sh, [o.id]);
+      this._beginDrag({ pointerId: pid, clientX: t.x, clientY: t.y, pointerType: 'touch' }, 'move');
+      if (this.act) this.act.touch = true;
+      this.o.toast && this.o.toast('Arrastra para mover');
+    }, 450) };
+  }
+  _cancelLong() { if (this.long) { clearTimeout(this.long.t); this.long = null; } }
+
+  /* ---------- trazos ---------- */
+  _pt(e, sh, prev) {
+    const [sx, sy] = this.local(e); let [x, y] = this.toWorld(sx, sy); x -= sh.x; y -= sh.y;
+    let p = .55, alt = 1.4;
+    if (e.pointerType === 'pen') {
+      p = e.pressure || .5;
+      if (e.altitudeAngle != null) alt = e.altitudeAngle;
+      else if (e.tiltX || e.tiltY) { const tx = Math.tan(e.tiltX * Math.PI / 180), ty = Math.tan(e.tiltY * Math.PI / 180); alt = Math.atan(1 / Math.max(.001, Math.hypot(tx, ty))); }
+    } else if (prev) {
+      const dt = Math.max(1, e.timeStamp - this.lastT); const sp = Math.hypot(x - prev[0], y - prev[1]) * this.v.s / dt;
+      const tg = Math.max(.25, Math.min(1, 1.05 - sp * .4)); p = prev[2] + (tg - prev[2]) * .3;
+    }
+    /* el Pencil no se suaviza: la tinta cae justo donde está la punta */
+    if (prev && e.pointerType !== 'pen') { x = prev[0] + (x - prev[0]) * .6; y = prev[1] + (y - prev[1]) * .6; }
+    this.lastT = e.timeStamp;
+    return [Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(p * 100) / 100, Math.round(alt * 100) / 100];
+  }
+  _beginStroke(e, sh, lx, ly) {
+    const T = this.tools, cfg = T.cfg[T.tool];
+    this.recent = []; this.evr.t = 0;
+    const s = { k: 's', id: uid(), t: T.tool, c: cfg.c, w: cfg.w, p: [], seed: (Math.random() * 1e9) | 0 };
+    if (this.mode === 'board') { const n = this._noteAt(sh, lx, ly); if (n) s.on = n.id; }
+    this.act = { type: 'stroke', pid: e.pointerId, touch: e.pointerType === 'touch', sh, s, drawn: 1, straight: null };
+    this.lastT = e.timeStamp;
+    s.p.push(this._pt(e, sh, null));
+    this.holdAt = this.local(e); this._arm();
+    this._clear(this.live); this._paint();
+  }
+  _paint() {
+    const a = this.act; if (!a || a.type !== 'stroke') return;
+    const s = a.s, c = this.live;
+    if (s.t === 'marcador' || a.straight) { this._clear(c); c.save(); this._setT(c, a.sh); this._clip(c, a.sh); drawStroke(c, s, 1, !!a.straight); c.restore(); a.drawn = s.p.length; return; }
+    c.save(); this._setT(c, a.sh); this._clip(c, a.sh); drawStroke(c, s, a.drawn, false); c.restore();
+    a.drawn = s.p.length;
+  }
+  _moveStroke(e) {
+    const a = this.act, s = a.s;
+    if (e.pointerType === 'pen') {
+      const t = e.timeStamp;
+      if (this.evr.t) this.evr.dt = this.evr.dt * .85 + Math.max(4, Math.min(50, t - this.evr.t)) * .15;
+      this.evr.t = t; diag.rate = Math.round(1000 / this.evr.dt);
+    }
+    for (const ev of this._evs(e)) {
+      const p = this._pt(ev, a.sh, s.p[s.p.length - 1]);
+      if (ev.pointerType === 'pen') diag.pr = ev.pressure;
+      this.recent.push([p[0], p[1], ev.timeStamp]); if (this.recent.length > 5) this.recent.shift();
+      if (a.straight === 'line') s.p = lineP(s.p[0], p, a.avg);
+      else if (!a.straight) s.p.push(p);
+    }
+    const L = this.local(e);
+    if (!a.straight && Math.hypot(L[0] - this.holdAt[0], L[1] - this.holdAt[1]) > 4) { this.holdAt = L; this._arm(); }
+    this._paint(); this._predict(e);
+  }
+  /* predicción: dibuja por adelantado el pedacito que viene, para que la tinta vaya pegada a la punta */
+  _predict(e) {
+    this._clear(this.pred);
+    const a = this.act; if (!a || a.type !== 'stroke' || a.straight || a.s.p.length < 2) return;
+    const s = a.s, P = s.p, n = P.length, L = P[n - 1], sc = this.v.s, Q = [];
+    const pe = e && typeof e.getPredictedEvents === 'function' ? e.getPredictedEvents() : null;
+    if (pe && pe.length) {
+      diag.np = true;
+      for (const q of pe) { const [sx, sy] = this.local(q); const w = this.toWorld(sx, sy); Q.push([w[0] - a.sh.x, w[1] - a.sh.y, q.pressure > 0 ? q.pressure : L[2], L[3]]); }
+    } else if (this.recent.length >= 2) {
+      const r0 = this.recent[0], r1 = this.recent[this.recent.length - 1], dt = r1[2] - r0[2];
+      if (dt <= 0) return;
+      const hz = Math.max(8, Math.min(30, this.evr.dt * 1.25)), vx = (r1[0] - r0[0]) / dt, vy = (r1[1] - r0[1]) / dt;
+      for (const f of [.34, .67, 1]) Q.push([L[0] + vx * hz * f, L[1] + vy * hz * f, L[2], L[3]]);
+    }
+    if (!Q.length) return;
+    const cap = (pe && pe.length ? 44 : 30) / sc; let acc = 0, pv = L; const out = [];
+    for (const q of Q) {
+      const d = Math.hypot(q[0] - pv[0], q[1] - pv[1]);
+      if (acc + d > cap) { const k = (cap - acc) / (d || 1); if (k > 0) out.push([pv[0] + (q[0] - pv[0]) * k, pv[1] + (q[1] - pv[1]) * k, q[2], q[3]]); break; }
+      acc += d; out.push(q); pv = q;
+    }
+    if (!out.length) return;
+    const c = this.pred; c.save(); this._setT(c, a.sh); this._clip(c, a.sh);
+    if (s.t === 'marcador' || s.t === 'lapiz') drawStroke(c, { t: s.t, c: s.c, w: s.w, seed: s.seed + n, p: [L, ...out] }, 1, true);
+    else drawStroke(c, { t: s.t, c: s.c, w: s.w, seed: s.seed, off: n - 2, p: [P[n - 2], L, ...out] }, 2, true);
+    c.restore();
+  }
+  _hover(e) {
+    diag.hover = true; this._clear(this.pred);
+    const T = this.tools; if (!PENS.includes(T.tool) && T.tool !== 'goma') return;
+    const [sx, sy] = this.local(e), cfg = T.cfg[T.tool], c = this.pred, D = this.DPR;
+    c.setTransform(D, 0, 0, D, 0, 0); c.beginPath();
+    if (T.tool === 'goma') { c.arc(sx, sy, this._eraseR() * this.v.s, 0, PI2); c.strokeStyle = 'rgba(30,30,40,.5)'; c.lineWidth = 1.2; c.stroke(); return; }
+    const r = Math.max(1.5, (T.tool === 'marcador' ? cfg.w * 1.6 : cfg.w * .6) * this.v.s);
+    c.arc(sx, sy, r, 0, PI2); c.fillStyle = cfg.c; c.globalAlpha = .45; c.fill(); c.globalAlpha = 1;
+  }
+  _arm() { clearTimeout(this.holdT); this.holdT = setTimeout(() => this._straighten(), 650); }
+  _straighten() {
+    const a = this.act; if (!a || a.type !== 'stroke' || a.straight) return;
+    const r = recognize(a.s.p, this.v.s); if (!r) return;
+    a.s.p = r.p; a.straight = r.line ? 'line' : 'shape';
+    a.avg = r.p[0][2];
+    this.o.toast && this.o.toast(r.name);
+    this._clear(this.pred); this._paint();
+  }
+  _endStroke() {
+    clearTimeout(this.holdT); this._clear(this.pred);
+    const a = this.act; this.act = null;
+    const s = a.s, sh = a.sh;
+    const before = sh.doc.items.slice();
+    sh.doc.items.push(s);
+    this._record(sh, before, { fast: true });
+    this._clear(this.live);
+    if (this.mode !== 'board' && sh === this.sheets[this.sheets.length - 1]) { const b = strokeBox(s); if (b[3] > sh.h * .8) this.o.onNearEnd && this.o.onNearEnd(sh); }
+  }
+
+  /* ---------- borrador ---------- */
+  _eraseR() { return Math.max(3, this.tools.cfg.goma.w * .9); }
+  _beginErase(e, sh) {
+    this.act = { type: 'erase', pid: e.pointerId, touch: e.pointerType === 'touch', sh, before: sh.doc.items.slice(), g: this.tools.cfg.goma.g };
+    this._eraseAt(e);
+  }
+  _eraseAt(e) {
+    const a = this.act, sh = a.sh, r = this._eraseR(), boxes = [];
+    for (const ev of this._evs(e)) {
+      const [sx, sy] = this.local(ev), w = this.toWorld(sx, sy), lx = w[0] - sh.x, ly = w[1] - sh.y;
+      const D = sh.doc.items;
+      for (let i = D.length - 1; i >= 0; i--) {
+        const it = D[i];
+        if (it.k === 's') {
+          const b = strokeBox(it); const pad = r + strokePad(it) * .5;
+          if (lx < b[0] - r || lx > b[2] + r || ly < b[1] - r || ly > b[3] + r) continue;
+          if (a.g === 'area') { const pcs = this._cut(it, lx, ly, pad); if (pcs) { D.splice(i, 1, ...pcs); boxes.push(b); } }
+          else if (this._near(it.p, lx, ly, pad)) { D.splice(i, 1); boxes.push(b); }
+        } else if (it.k === 'arrow') {
+          const [p, q] = arrowEnds(it, sh.lookup);
+          if (segD2(lx, ly, p, q) < (r + it.w) ** 2) { boxes.push(itemBox(it, sh.lookup)); D.splice(i, 1); }
+        }
+      }
+      a.last = [lx, ly];
+    }
+    if (boxes.length) { this._refresh(sh); this.invalidate(sh, unionBox(boxes)); }
+    if (a.last) this._ring(sh, a.last[0], a.last[1], r);
+  }
+  _near(P, x, y, pad) {
+    const p2 = pad * pad;
+    for (let k = 0; k < P.length; k++) {
+      if ((P[k][0] - x) ** 2 + (P[k][1] - y) ** 2 < p2) return true;
+      if (k && segD2(x, y, P[k - 1], P[k]) < p2) return true;
+    }
+    return false;
+  }
+  _cut(s, cx, cy, R) {
+    const P = s.p, R2 = R * R, pts = [];
+    for (let i = 0; i < P.length; i++) {
+      if (i) {
+        const a = P[i - 1], b = P[i], d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (d > R * .5 && segD2(cx, cy, a, b) < R2 * 1.2) {
+          const n = Math.ceil(d / (R * .33));
+          for (let k = 1; k < n; k++) { const t = k / n; pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, b[3]]); }
+        }
+      }
+      pts.push(P[i]);
+    }
+    const runs = []; let run = [], any = false;
+    for (const q of pts) {
+      if ((q[0] - cx) ** 2 + (q[1] - cy) ** 2 < R2) { any = true; if (run.length) runs.push(run); run = []; }
+      else run.push(q);
+    }
+    if (run.length) runs.push(run);
+    if (!any) return null;
+    return runs.filter(r => r.length > 1).map((r, k) => ({ ...s, id: uid(), seed: s.seed + k + 1, p: r.map(q => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10, q[2], q[3]]) }));
+  }
+  _ring(sh, x, y, r) {
+    const c = this.live; this._clear(c); this._setT(c, sh);
+    c.strokeStyle = 'rgba(30,30,40,.55)'; c.lineWidth = 1.2 / this.v.s; c.beginPath(); c.arc(x, y, r, 0, PI2); c.stroke();
+  }
+  _endErase() {
+    const a = this.act; this.act = null; this._clear(this.live);
+    this._record(a.sh, a.before, { skip: true });
+  }
+
+  /* ---------- lazo y selección ---------- */
+  _beginLasso(e, sh, lx, ly) { this.act = { type: 'lasso', pid: e.pointerId, touch: e.pointerType === 'touch', sh, pts: [[lx, ly]], len: 0 }; }
+  _moveLasso(e) {
+    const a = this.act;
+    for (const ev of this._evs(e)) {
+      const [sx, sy] = this.local(ev), w = this.toWorld(sx, sy), p = [w[0] - a.sh.x, w[1] - a.sh.y], L = a.pts[a.pts.length - 1];
+      const d = Math.hypot(p[0] - L[0], p[1] - L[1]);
+      if (d * this.v.s > 2) { a.pts.push(p); a.len += d; }
+    }
+    const c = this.live; this._clear(c); this._setT(c, a.sh);
+    c.setLineDash([6 / this.v.s, 5 / this.v.s]); c.strokeStyle = '#2346d8'; c.lineWidth = 1.6 / this.v.s; c.fillStyle = 'rgba(35,70,216,.06)';
+    c.beginPath(); a.pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.fill(); c.stroke(); c.setLineDash([]);
+  }
+  _endLasso() {
+    const a = this.act; this.act = null; this._clear(this.live);
+    const sh = a.sh; let ids = [];
+    if (a.len * this.v.s < 14) { const it = this._hitItem(sh, a.pts[0][0], a.pts[0][1]); if (it) ids = [it.id]; }
+    else {
+      const P = a.pts;
+      for (const it of sh.doc.items) {
+        if (it.k === 's') {
+          if (it.on && sh.lookup.has(it.on)) continue;
+          const step = Math.max(1, Math.floor(it.p.length / 30)); let n = 0, ins = 0;
+          for (let i = 0; i < it.p.length; i += step) { n++; if (inPoly(it.p[i][0], it.p[i][1], P)) ins++; }
+          if (n && ins / n >= .6) ids.push(it.id);
+        } else if (it.k === 'arrow') {
+          const [p, q] = arrowEnds(it, sh.lookup);
+          if (inPoly((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, P)) ids.push(it.id);
+        } else if (inPoly(it.x + it.w / 2, it.y + it.h / 2, P)) ids.push(it.id);
+      }
+    }
+    if (ids.length) this.setSelection(sh, ids); else this.clearSelection();
+  }
+  _hitItem(sh, x, y) {
+    const D = sh.doc.items, tol = 10 / this.v.s;
+    for (let i = D.length - 1; i >= 0; i--) {
+      const it = D[i];
+      if (it.k === 's') { const b = strokeBox(it); if (x < b[0] - tol || x > b[2] + tol || y < b[1] - tol || y > b[3] + tol) continue; if (this._near(it.p, x, y, strokePad(it) + tol)) return it.on && sh.lookup.get(it.on) || it; }
+      else if (it.k === 'arrow') { const [p, q] = arrowEnds(it, sh.lookup); if (segD2(x, y, p, q) < (tol + it.w) ** 2) return it; }
+    }
+    return this._objAt(sh, x, y, true);
+  }
+  _objAt(sh, x, y, frames) {
+    const D = sh.doc.items;
+    for (let i = D.length - 1; i >= 0; i--) { const it = D[i]; if ((it.k === 'note' || it.k === 'img') && x >= it.x && x <= it.x + it.w && y >= it.y && y <= it.y + it.h) return it; }
+    if (frames) for (let i = D.length - 1; i >= 0; i--) { const it = D[i]; if (it.k === 'frame' && x >= it.x && x <= it.x + it.w && y >= it.y - 40 && y <= it.y + it.h) { if (y < it.y + 4 || x < it.x + 30 || x > it.x + it.w - 30 || y > it.y + it.h - 30) return it; } }
+    return null;
+  }
+  _noteAt(sh, x, y) { const D = sh.doc.items; for (let i = D.length - 1; i >= 0; i--) { const it = D[i]; if (it.k === 'note' && x >= it.x && x <= it.x + it.w && y >= it.y && y <= it.y + it.h) return it; } return null; }
+  setSelection(sh, ids) {
+    this.selection = { sh, ids: new Set(ids) };
+    this._selBox(); this._drawSelection(); this._showMenu();
+    this.o.onSelect && this.o.onSelect(this.selection);
+  }
+  clearSelection() {
+    if (!this.selection) return;
+    this.selection = null; this._clear(this.sel); this.menu.hidden = true;
+    this.o.onSelect && this.o.onSelect(null);
+  }
+  hasSelection() { return !!this.selection; }
+  _selItems() { const s = this.selection; return s ? s.sh.doc.items.filter(it => s.ids.has(it.id)) : []; }
+  _selBox() { const s = this.selection; if (!s) return; s.box = unionBox(this._selItems().map(it => itemBox(it, s.sh.lookup))); if (!s.box) this.clearSelection(); }
+  _selScreen() {
+    const s = this.selection, sh = s.sh, v = this.v, a = this.act && this.act.type === 'drag' ? this.act : null;
+    let b = s.box.slice();
+    if (a) { if (a.kind === 'move') b = [b[0] + a.dx, b[1] + a.dy, b[2] + a.dx, b[3] + a.dy]; else b = [b[0], b[1], b[0] + (b[2] - b[0]) * a.k, b[1] + (b[3] - b[1]) * a.k]; }
+    return [(b[0] + sh.x) * v.s + v.x, (b[1] + sh.y) * v.s + v.y, (b[2] + sh.x) * v.s + v.x, (b[3] + sh.y) * v.s + v.y];
+  }
+  _selHit(sx, sy) {
+    if (!this.selection || !this.selection.box) return null;
+    const b = this._selScreen();
+    if (Math.hypot(sx - b[2], sy - b[3]) < 26) return 'resize';
+    if (sx >= b[0] - 10 && sx <= b[2] + 10 && sy >= b[1] - 10 && sy <= b[3] + 10) return 'move';
+    return null;
+  }
+  _drawSelection() {
+    const c = this.sel; this._clear(c);
+    const s = this.selection; if (!s || !s.box) return;
+    const a = this.act && this.act.type === 'drag' ? this.act : null;
+    if (a) {
+      const sh = s.sh, xf = it => this._xf(it, a), tl = new Map(sh.lookup);
+      for (const id of a.ids) { const o = sh.lookup.get(id); if (o) tl.set(id, xf(o)); }
+      c.save(); this._setT(c, sh);
+      for (const it of ordered(a.items)) drawItem(c, it.k === 'arrow' && (a.ids.has(it.a.o) || a.ids.has(it.b.o)) && !a.ids.has(it.id) ? it : xf(it), tl, this.v.s, a.items.length > 400);
+      c.restore();
+    }
+    const D = this.DPR, b = this._selScreen();
+    c.setTransform(D, 0, 0, D, 0, 0);
+    c.setLineDash([6, 5]); c.strokeStyle = '#2346d8'; c.lineWidth = 1.5;
+    c.strokeRect(b[0] - 6, b[1] - 6, b[2] - b[0] + 12, b[3] - b[1] + 12); c.setLineDash([]);
+    c.fillStyle = '#fff'; c.beginPath(); c.arc(b[2] + 6, b[3] + 6, 10, 0, PI2); c.fill(); c.stroke();
+    c.fillStyle = '#2346d8'; c.beginPath(); c.arc(b[2] + 6, b[3] + 6, 4, 0, PI2); c.fill();
+    this._placeMenu(b);
+  }
+  _placeMenu(b) {
+    if (this.menu.hidden) return;
+    const mw = this.menu.offsetWidth || 300, mh = this.menu.offsetHeight || 48;
+    let x = (b[0] + b[2]) / 2 - mw / 2, y = b[1] - mh - 18;
+    if (y < 8) y = Math.min(this.H - mh - 8, b[3] + 22);
+    x = Math.max(8, Math.min(this.W - mw - 8, x));
+    this.menu.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
+  }
+  _showMenu() {
+    const items = this._selItems(); if (!items.length) { this.menu.hidden = true; return; }
+    const notes = items.some(i => i.k === 'note'), inks = items.some(i => i.k === 's' || i.k === 'arrow');
+    const sw = [...(inks ? COLORS.slice(0, 8) : []), ...(notes ? NOTE_COLORS : [])];
+    const oneFrame = items.length === 1 && items[0].k === 'frame';
+    this.menu.innerHTML = `${sw.map(c => `<button class="sw1" data-c="${c}" style="--c:${c}" aria-label="Color"></button>`).join('')}
+      ${oneFrame ? '<button data-a="name">Nombre</button>' : ''}<button data-a="dup">Duplicar</button><button data-a="del" class="danger">Borrar</button>`;
+    this.menu.hidden = false;
+    this.menu.onclick = ev => {
+      const b = ev.target.closest('button'); if (!b) return;
+      if (b.dataset.c) this.recolor(b.dataset.c);
+      else if (b.dataset.a === 'dup') this.duplicate();
+      else if (b.dataset.a === 'del') this.deleteSelection();
+      else if (b.dataset.a === 'name') this.renameFrame();
+    };
+    this.menu.onpointerdown = ev => ev.stopPropagation();
+    requestAnimationFrame(() => this.selection && this._drawSelection());
+  }
+  _moving(sh, ids) {
+    const D = sh.doc.items, set = new Set(ids);
+    for (const it of D) if (set.has(it.id) && it.k === 'frame') {
+      for (const x of D) { if (x === it || x.k === 'arrow' || x.k === 'frame' && set.has(x.id)) continue; const b = itemBox(x, sh.lookup); if (b[0] >= it.x - 2 && b[2] <= it.x + it.w + 2 && b[1] >= it.y - 2 && b[3] <= it.y + it.h + 2) set.add(x.id); }
+    }
+    for (const it of D) if (it.k === 's' && it.on && set.has(it.on)) set.add(it.id);
+    return set;
+  }
+  _beginDrag(e, kind) {
+    const s = this.selection, sh = s.sh, ids = this._moving(sh, s.ids);
+    const items = sh.doc.items.filter(it => ids.has(it.id) || (it.k === 'arrow' && (ids.has(it.a.o) || ids.has(it.b.o))));
+    this.act = { type: 'drag', pid: e.pointerId, touch: e.pointerType === 'touch', sh, kind, ids, items, start: this.local(e), dx: 0, dy: 0, k: 1, box: s.box.slice() };
+    this.hidden = new Set(items.map(i => i.id));
+    this.menu.hidden = true;
+    this.invalidate(sh, unionBox(items.map(it => itemBox(it, sh.lookup))));
+  }
+  _moveDrag(e) {
+    const a = this.act, [sx, sy] = this.local(e);
+    if (a.kind === 'move') { a.dx = (sx - a.start[0]) / this.v.s; a.dy = (sy - a.start[1]) / this.v.s; }
+    else {
+      const b = a.box, w0 = Math.max(1, b[2] - b[0]), h0 = Math.max(1, b[3] - b[1]);
+      const nx = (sx - a.start[0]) / this.v.s, ny = (sy - a.start[1]) / this.v.s;
+      a.k = Math.max(.15, Math.min(8, ((w0 + nx) / w0 + (h0 + ny) / h0) / 2));
+    }
+    this._drawSelection();
+  }
+  _xf(it, a) {
+    const mv = a.kind === 'move', b = a.box;
+    const T = mv ? (x, y) => [x + a.dx, y + a.dy] : (x, y) => [b[0] + (x - b[0]) * a.k, b[1] + (y - b[1]) * a.k];
+    const r1 = v => Math.round(v * 10) / 10;
+    switch (it.k) {
+      case 's': return { ...it, p: it.p.map(q => { const [x, y] = T(q[0], q[1]); return [r1(x), r1(y), q[2], q[3]]; }), w: mv ? it.w : Math.round(it.w * a.k * 100) / 100 };
+      case 'arrow': { const n = { ...it, a: { ...it.a }, b: { ...it.b } }; if (a.ids.has(it.id)) { [n.a.x, n.a.y] = T(n.a.x, n.a.y); [n.b.x, n.b.y] = T(n.b.x, n.b.y); if (!mv) n.w = it.w * a.k; } return n; }
+      default: { const [x, y] = T(it.x, it.y); return { ...it, x: r1(x), y: r1(y), w: mv ? it.w : r1(it.w * a.k), h: mv ? it.h : r1(it.h * a.k) }; }
+    }
+  }
+  _endDrag() {
+    const a = this.act; this.act = null;
+    const sh = a.sh, before = sh.doc.items.slice();
+    this.hidden = new Set();
+    if (a.dx || a.dy || a.k !== 1) {
+      const D = sh.doc.items;
+      for (let i = 0; i < D.length; i++) if (a.ids.has(D[i].id)) D[i] = this._xf(D[i], a);
+      this._record(sh, before);
+    } else this.invalidate(sh, unionBox(a.items.map(it => itemBox(it, sh.lookup))));
+    if (this.selection) { this._selBox(); this._showMenu(); this._drawSelection(); }
+  }
+  recolor(col) {
+    const s = this.selection; if (!s) return;
+    const sh = s.sh, before = sh.doc.items.slice(), D = sh.doc.items, isNote = NOTE_COLORS.includes(col);
+    for (let i = 0; i < D.length; i++) {
+      const it = D[i]; if (!s.ids.has(it.id)) continue;
+      if (it.k === 'note' && isNote) D[i] = { ...it, c: col };
+      else if ((it.k === 's' || it.k === 'arrow') && !isNote) D[i] = { ...it, c: it.t === 'marcador' ? it.c : col };
+    }
+    this._record(sh, before); this._selBox(); this._drawSelection();
+  }
+  duplicate() {
+    const s = this.selection; if (!s) return;
+    const sh = s.sh, ids = this._moving(sh, s.ids), before = sh.doc.items.slice(), map = new Map(), off = 28;
+    const src = sh.doc.items.filter(it => ids.has(it.id));
+    for (const it of src) map.set(it.id, uid());
+    const copies = src.map(it => {
+      const c = JSON.parse(JSON.stringify(it)); c.id = map.get(it.id);
+      if (c.k === 's') { c.p = c.p.map(q => [q[0] + off, q[1] + off, q[2], q[3]]); if (c.on) c.on = map.get(c.on) || c.on; }
+      else if (c.k === 'arrow') { for (const e of [c.a, c.b]) { if (e.o && map.has(e.o)) e.o = map.get(e.o); else if (e.o) { /* sigue pegada al original */ } e.x += off; e.y += off; } }
+      else { c.x += off; c.y += off; }
+      return c;
+    });
+    sh.doc.items.push(...copies);
+    this._record(sh, before);
+    this.setSelection(sh, copies.filter(c => s.ids.has([...map.entries()].find(([, v]) => v === c.id)[0])).map(c => c.id));
+    this.o.toast && this.o.toast('Duplicado');
+  }
+  deleteSelection() {
+    const s = this.selection; if (!s) return;
+    const sh = s.sh, sel = new Set(s.ids);
+    for (const it of sh.doc.items) if (it.k === 's' && it.on && sel.has(it.on)) sel.add(it.id);
+    for (const it of sh.doc.items) if (it.k === 'arrow' && (sel.has(it.a.o) || sel.has(it.b.o))) sel.add(it.id);
+    const before = sh.doc.items.slice();
+    sh.doc.items = sh.doc.items.filter(it => !sel.has(it.id));
+    this.clearSelection();
+    this._record(sh, before);
+    this.o.toast && this.o.toast('Borrado. Deshacer lo recupera');
+  }
+  async renameFrame() {
+    const it = this._selItems()[0]; if (!it || it.k !== 'frame') return;
+    const name = await this.o.ask('Nombre de la zona', it.name || '');
+    if (name == null) return;
+    const sh = this.selection.sh, before = sh.doc.items.slice(), D = sh.doc.items, i = D.indexOf(it);
+    D[i] = { ...it, name: name.trim() || it.name };
+    this._record(sh, before); this._selBox(); this._drawSelection();
+  }
+  frames() { return this.mode === 'board' ? this.sheets[0].doc.items.filter(i => i.k === 'frame') : []; }
+
+  /* ---------- notas, zonas y flechas ---------- */
+  _beginCreate(e, sh, kind, lx, ly) { this.act = { type: 'create', kind, pid: e.pointerId, touch: e.pointerType === 'touch', sh, a: [lx, ly], b: [lx, ly] }; }
+  _moveCreate(e) {
+    const a = this.act, [sx, sy] = this.local(e), w = this.toWorld(sx, sy);
+    a.b = [w[0] - a.sh.x, w[1] - a.sh.y];
+    const c = this.live; this._clear(c); this._setT(c, a.sh);
+    const x = Math.min(a.a[0], a.b[0]), y = Math.min(a.a[1], a.b[1]), W = Math.abs(a.b[0] - a.a[0]), H = Math.abs(a.b[1] - a.a[1]);
+    if (a.kind === 'note') { c.fillStyle = this.tools.cfg.nota.c; c.globalAlpha = .8; c.fillRect(x, y, W, H); c.globalAlpha = 1; }
+    else { c.setLineDash([8 / this.v.s, 6 / this.v.s]); c.strokeStyle = '#2346d8'; c.lineWidth = 1.5 / this.v.s; c.strokeRect(x, y, W, H); c.setLineDash([]); }
+  }
+  async _endCreate() {
+    const a = this.act; this.act = null; this._clear(this.live);
+    const sh = a.sh, s = this.v.s;
+    let x = Math.min(a.a[0], a.b[0]), y = Math.min(a.a[1], a.b[1]), w = Math.abs(a.b[0] - a.a[0]), h = Math.abs(a.b[1] - a.a[1]);
+    let item;
+    if (a.kind === 'note') {
+      if (w * s < 30 && h * s < 30) { w = h = 200; x = a.a[0] - 100; y = a.a[1] - 100; }
+      w = Math.max(80, w); h = Math.max(80, h);
+      item = { k: 'note', id: uid(), x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h), c: this.tools.cfg.nota.c };
+    } else {
+      if (w * s < 40 || h * s < 40) { w = 600; h = 400; x = a.a[0] - 300; y = a.a[1] - 200; }
+      const n = sh.doc.items.filter(i => i.k === 'frame').length + 1;
+      const name = await this.o.ask('Nombre de la zona', 'Zona ' + n);
+      if (name == null) return;
+      item = { k: 'frame', id: uid(), x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h), name: name.trim() || 'Zona ' + n };
+    }
+    const before = sh.doc.items.slice();
+    if (item.k === 'frame') sh.doc.items.unshift(item); else sh.doc.items.push(item);
+    this._record(sh, before);
+    this.o.onCreated && this.o.onCreated(item.k);
+  }
+  _beginArrow(e, sh, lx, ly) {
+    const o = this._objAt(sh, lx, ly, true);
+    this.act = { type: 'arrow', pid: e.pointerId, touch: e.pointerType === 'touch', sh, a: { x: lx, y: ly, o: o ? o.id : undefined }, b: { x: lx, y: ly } };
+  }
+  _moveArrow(e) {
+    const a = this.act, [sx, sy] = this.local(e), w = this.toWorld(sx, sy);
+    a.b = { x: w[0] - a.sh.x, y: w[1] - a.sh.y };
+    const o = this._objAt(a.sh, a.b.x, a.b.y, true); if (o && o.id !== a.a.o) a.b.o = o.id; else delete a.b.o;
+    const c = this.live; this._clear(c); this._setT(c, a.sh);
+    drawItem(c, { k: 'arrow', a: a.a, b: a.b, c: this.tools.cfg.flecha.c, w: this.tools.cfg.flecha.w }, a.sh.lookup, this.v.s);
+    if (a.b.o) { const t = a.sh.lookup.get(a.b.o); c.strokeStyle = '#2346d8'; c.lineWidth = 2 / this.v.s; c.strokeRect(t.x - 4, t.y - 4, t.w + 8, t.h + 8); }
+  }
+  _endArrow() {
+    const a = this.act; this.act = null; this._clear(this.live);
+    if (Math.hypot(a.b.x - a.a.x, a.b.y - a.a.y) * this.v.s < 24 && !(a.b.o && a.b.o !== a.a.o)) return;
+    const sh = a.sh, before = sh.doc.items.slice();
+    sh.doc.items.push({ k: 'arrow', id: uid(), a: a.a.o ? { o: a.a.o, x: a.a.x, y: a.a.y } : { x: a.a.x, y: a.a.y }, b: a.b.o ? { o: a.b.o, x: a.b.x, y: a.b.y } : { x: a.b.x, y: a.b.y }, c: this.tools.cfg.flecha.c, w: this.tools.cfg.flecha.w });
+    this._record(sh, before);
+  }
+
+  /* ---------- fotos ---------- */
+  async insertImage(file) {
+    const img = await addImage(file);
+    let sh, cx, cy;
+    const [wx, wy] = this.toWorld(this.W / 2, this.H / 2);
+    const board = this.mode === 'board';
+    const maxW = board ? this.W / this.v.s * .5 : 560, maxH = board ? this.H / this.v.s * .5 : 640;
+    const k = Math.min(1, maxW / img.w, maxH / img.h), w = Math.round(img.w * k), h = Math.round(img.h * k);
+    if (board) { sh = this.sheets[0]; cx = wx; cy = wy; }
+    else { sh = this.sheetAt(500, wy) || this.sheets[this.currentSheet()]; cx = 500; cy = Math.max(180 + h / 2, Math.min(sh.h - 40 - h / 2, wy - sh.y)); }
+    const item = { k: 'img', id: uid(), f: img.id, x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h };
+    const before = sh.doc.items.slice();
+    sh.doc.items.push(item);
+    this._record(sh, before);
+    this.setSelection(sh, [item.id]);
+  }
+
+  /* ---------- mapa pequeño del tablero ---------- */
+  _mmSoon() { if (!this.mm) return; clearTimeout(this._mmT); this._mmT = setTimeout(() => this._mmRender(), 450); }
+  _mmRender() {
+    if (!this.mm || this.dead) return;
+    const doc = this.sheets[0].doc, b = contentBox(doc);
+    this._mmContent = null;
+    if (!b || doc.items.length < 2) { this.mm.hidden = true; this._mmMap = null; return; }
+    const m = 80, B = [b[0] - m, b[1] - m, b[2] + m, b[3] + m], MW = 180, MH = 120;
+    const k = Math.min(MW / (B[2] - B[0]), MH / (B[3] - B[1]));
+    const D = this.DPR, cv = document.createElement('canvas'); cv.width = MW * D; cv.height = MH * D;
+    const c = cv.getContext('2d'); c.setTransform(k * D, 0, 0, k * D, -B[0] * k * D, -B[1] * k * D);
+    const sh = this.sheets[0];
+    for (const it of sh.ord) drawItem(c, it, sh.lookup, k, true);
+    this._mmContent = cv; this._mmMap = { b: B, k };
+    this._mmDraw();
+  }
+  _mmDraw() {
+    if (!this._mmMap) return;
+    const [wx0, wy0] = this.toWorld(0, 0), [wx1, wy1] = this.toWorld(this.W, this.H), m = this._mmMap;
+    const fits = wx0 <= m.b[0] + 80 && wy0 <= m.b[1] + 80 && wx1 >= m.b[2] - 80 && wy1 >= m.b[3] - 80;
+    this.mm.hidden = fits;
+    if (fits) return;
+    const D = this.DPR, MW = 180, MH = 120;
+    if (this.mm.width !== MW * D) { this.mm.width = MW * D; this.mm.height = MH * D; }
+    const c = this.mmCtx; c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = 'rgba(253,252,248,.96)'; c.fillRect(0, 0, MW * D, MH * D);
+    if (this._mmContent) c.drawImage(this._mmContent, 0, 0);
+    c.setTransform(D, 0, 0, D, 0, 0);
+    c.strokeStyle = '#2346d8'; c.lineWidth = 1.5; c.fillStyle = 'rgba(35,70,216,.08)';
+    const x = (wx0 - m.b[0]) * m.k, y = (wy0 - m.b[1]) * m.k, w = (wx1 - wx0) * m.k, h = (wy1 - wy0) * m.k;
+    c.fillRect(x, y, w, h); c.strokeRect(x, y, w, h);
+  }
+}
