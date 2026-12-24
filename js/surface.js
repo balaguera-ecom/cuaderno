@@ -17,6 +17,17 @@ function segD2(px, py, a, b) {
   let t = L ? ((px - a[0]) * dx + (py - a[1]) * dy) / L : 0; t = Math.max(0, Math.min(1, t));
   const x = a[0] + t * dx - px, y = a[1] + t * dy - py; return x * x + y * y;
 }
+/* ¿se cruzan los segmentos ab y cd? */
+function segX(a, b, c, d) {
+  const o = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+/* distancia² entre los segmentos ab y cd (un segmento puede ser un solo punto) */
+function segSegD2(a, b, c, d) {
+  if (segX(a, b, c, d)) return 0;
+  return Math.min(segD2(a[0], a[1], c, d), segD2(b[0], b[1], c, d), segD2(c[0], c[1], a, b), segD2(d[0], d[1], a, b));
+}
 function inPoly(x, y, P) {
   let ins = false;
   for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
@@ -789,42 +800,45 @@ export class Surface {
     this.act = { type: 'erase', pid: e.pointerId, touch: e.pointerType === 'touch', sh, before: sh.doc.items.slice(), g: this.tools.cfg.goma.g };
     this._eraseAt(e);
   }
+  /* el Pencil llega a saltos (más aún si el iPad está ocupado redibujando): se borra todo el camino
+     entre un punto y el siguiente, no solo los puntos, para que nada se salte al pasar rápido */
   _eraseAt(e) {
-    const a = this.act, sh = a.sh, r = this._eraseR(), boxes = [];
+    const a = this.act, sh = a.sh, r = this._eraseR(), boxes = [], D = sh.doc.items;
     for (const ev of this._evs(e)) {
-      const [sx, sy] = this.local(ev), w = this.toWorld(sx, sy), lx = w[0] - sh.x, ly = w[1] - sh.y;
-      const D = sh.doc.items;
+      const [sx, sy] = this.local(ev), w = this.toWorld(sx, sy), B = [w[0] - sh.x, w[1] - sh.y], A = a.last || B;
+      const x0 = Math.min(A[0], B[0]) - r, y0 = Math.min(A[1], B[1]) - r, x1 = Math.max(A[0], B[0]) + r, y1 = Math.max(A[1], B[1]) + r;
       for (let i = D.length - 1; i >= 0; i--) {
         const it = D[i];
         if (it.k === 's') {
-          const b = strokeBox(it); const pad = r + strokePad(it) * .5;
-          if (lx < b[0] - r || lx > b[2] + r || ly < b[1] - r || ly > b[3] + r) continue;
-          if (a.g === 'area') { const pcs = this._cut(it, lx, ly, pad); if (pcs) { D.splice(i, 1, ...pcs); boxes.push(b); } }
-          else if (this._near(it.p, lx, ly, pad)) { D.splice(i, 1); boxes.push(b); }
+          const b = strokeBox(it); if (x1 < b[0] || x0 > b[2] || y1 < b[1] || y0 > b[3]) continue;
+          const pad = r + strokePad(it) * .5;
+          if (a.g === 'area') { const pcs = this._cut(it, A, B, pad); if (pcs) { D.splice(i, 1, ...pcs); boxes.push(b); } }
+          else if (this._nearSeg(it.p, A, B, pad)) { D.splice(i, 1); boxes.push(b); }
         } else if (it.k === 'arrow') {
           const [p, q] = arrowEnds(it, sh.lookup);
-          if (segD2(lx, ly, p, q) < (r + it.w) ** 2) { boxes.push(itemBox(it, sh.lookup)); D.splice(i, 1); }
+          if (segSegD2(A, B, p, q) < (r + it.w) ** 2) { boxes.push(itemBox(it, sh.lookup)); D.splice(i, 1); }
         }
       }
-      a.last = [lx, ly];
+      a.last = B;
     }
     if (boxes.length) { this._refresh(sh); this.invalidate(sh, unionBox(boxes)); }
     if (a.last) this._ring(sh, a.last[0], a.last[1], r);
   }
-  _near(P, x, y, pad) {
+  _near(P, x, y, pad) { return this._nearSeg(P, [x, y], [x, y], pad); }
+  /* ¿pasa el trazo P a menos de pad del camino del borrador (de A a B)? */
+  _nearSeg(P, A, B, pad) {
     const p2 = pad * pad;
-    for (let k = 0; k < P.length; k++) {
-      if ((P[k][0] - x) ** 2 + (P[k][1] - y) ** 2 < p2) return true;
-      if (k && segD2(x, y, P[k - 1], P[k]) < p2) return true;
-    }
+    if (P.length === 1) return segD2(P[0][0], P[0][1], A, B) < p2;
+    for (let k = 1; k < P.length; k++) if (segSegD2(A, B, P[k - 1], P[k]) < p2) return true;
     return false;
   }
-  _cut(s, cx, cy, R) {
+  /* borrador «por partes»: quita lo que queda a menos de R del camino de A a B y deja los pedazos */
+  _cut(s, A, B, R) {
     const P = s.p, R2 = R * R, pts = [];
     for (let i = 0; i < P.length; i++) {
       if (i) {
         const a = P[i - 1], b = P[i], d = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        if (d > R * .5 && segD2(cx, cy, a, b) < R2 * 1.2) {
+        if (d > R * .5 && segSegD2(a, b, A, B) < R2 * 1.2) {
           const n = Math.ceil(d / (R * .33));
           for (let k = 1; k < n; k++) { const t = k / n; pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, b[3]]); }
         }
@@ -833,7 +847,7 @@ export class Surface {
     }
     const runs = []; let run = [], any = false;
     for (const q of pts) {
-      if ((q[0] - cx) ** 2 + (q[1] - cy) ** 2 < R2) { any = true; if (run.length) runs.push(run); run = []; }
+      if (segD2(q[0], q[1], A, B) < R2) { any = true; if (run.length) runs.push(run); run = []; }
       else run.push(q);
     }
     if (run.length) runs.push(run);
