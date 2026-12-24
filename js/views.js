@@ -236,6 +236,8 @@ function agoPop(anchor, k) {
   popover(anchor, box, { align: 'right' });
   lazyThumbs(box);
 }
+/* fecha corta para la barra en horizontal: «Jue 24 dic» */
+const shortDate = k => { const d = M.keyDate(k); return ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'][d.getDay()] + ' ' + d.getDate() + ' ' + ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'][d.getMonth()]; };
 export async function diaryView(box, m, ctx) {
   const k = m[1] || today(), head = M.longDate(k), rel = relDay(k), drafts = new Set();
   const sheets = [];
@@ -244,7 +246,7 @@ export async function diaryView(box, m, ctx) {
   const sub = ed => { const n = ed.s.sheets.length, i = ed.s.currentSheet(), x = ed.q('.dt .sub'); if (x) x.textContent = rel + (n > 1 ? ` · hoja ${i + 1} de ${n}` : ''); };
   const ed = new Editor(box, {
     T: ctx.T, sheets, back: '#/inicio',
-    titleHtml: `<div class="dnav"><button type="button" class="ib" data-a="prev" aria-label="Día anterior">${I.left}</button><button type="button" class="dt" data-a="cal" title="Calendario"><b>${esc(head)}</b><small class="sub">${esc(rel)}</small></button><button type="button" class="ib" data-a="next" aria-label="Día siguiente">${I.right}</button></div>`,
+    titleHtml: `<div class="dnav"><button type="button" class="ib" data-a="prev" aria-label="Día anterior">${I.left}</button><button type="button" class="dt" data-a="cal" title="Calendario"><b><span class="lg">${esc(head)}</span><span class="st">${esc(shortDate(k))}</span></b><small class="sub">${esc(rel)}</small></button><button type="button" class="ib" data-a="next" aria-label="Día siguiente">${I.right}</button></div>`,
     rightHtml: `<button type="button" class="ib" data-a="ago" aria-label="Un día como hoy" title="Un día como hoy">${I.history}</button>`,
     onChange: doc => { if (drafts.has(doc.id)) { drafts.delete(doc.id); M.adoptDiaryPage(k, doc); } },
     onNearEnd: (sh, ed) => {
@@ -263,6 +265,7 @@ export async function diaryView(box, m, ctx) {
     menu: ed => {
       const id = ed.curId(), draft = drafts.has(id), doc = ed.s.sheets[ed.s.currentSheet()].doc;
       return [
+        ...(ed.root.classList.contains('una') ? [{ label: 'Un día como hoy', icon: I.history, action: () => agoPop(ed.q('[data-a=more]'), k) }, '-'] : []),
         { label: 'Papel de esta hoja…', icon: I.paper, action: () => paperDialog(ed, id, doc, draft, false) },
         { label: 'Insertar foto', icon: I.photo, action: () => ed.pickPhoto() },
         { label: 'Pasar esta hoja a un cuaderno', icon: I.move, disabled: draft, action: () => moveDialog(id, ctx) },
@@ -480,7 +483,7 @@ export async function settingsView(box, m, ctx) {
         <div class="row"><span><b>Bloquear ahora</b></span><button type="button" class="btn sm" data-a="lock">${I.lock} Bloquear</button></div>
       </section>
       <section class="card"><h2>${I.pluma} Escritura</h2>
-        <div class="row"><span><b>Dibujar también con el dedo</b><small>Si está apagado, el dedo solo mueve y hace zoom</small></span>${seg('finger', finger, [[true, 'Sí'], [false, 'No']])}</div>
+        <div class="row"><span><b>Escribir también con el dedo</b><small>Si está apagado, el dedo solo mueve y hace zoom. También se cambia con la mano de la barra</small></span>${seg('finger', finger, [[true, 'Sí'], [false, 'No']])}</div>
         <div class="row"><span><b>Papel del diario</b><small>Para los días nuevos</small></span>${seg('diaryPaper', paper, Object.entries(PAPERS))}</div>
       </section>
       <section class="card"><h2>${I.download} Copia de seguridad</h2>
@@ -523,7 +526,7 @@ export async function settingsView(box, m, ctx) {
       g.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
       if (name === 'lockAfter') { await setPref('lockAfter', v); ctx.prefsChanged(); }
       else if (name === 'curtain') { await setPref('curtain', v); ctx.prefsChanged(); }
-      else if (name === 'finger') { ctx.T.fingerDraw = v; ctx.T.penOnly = !v && ctx.T.penOnly; await setPref('fingerDraw', v); await setPref('penOnly', ctx.T.penOnly); toast(v ? 'Ahora el dedo también dibuja' : 'El dedo solo mueve la hoja'); }
+      else if (name === 'finger') { ctx.T.fingerDraw = v; await setPref('fingerDraw', v); toast(v ? 'Ahora el dedo también escribe' : 'El dedo solo mueve la hoja'); }
       else if (name === 'diaryPaper') { st.index.settings.diaryPaper = v; touchIndex(); toast('Los días nuevos usarán ese papel'); }
       return;
     }

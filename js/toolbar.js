@@ -16,7 +16,8 @@ export async function loadTools() {
     tool: saved && cfg[saved.tool] && saved.tool !== 'mano' ? saved.tool : 'pluma',
     pen: saved && PENS.includes(saved.pen) ? saved.pen : 'pluma',
     cfg, favs: saved && saved.favs || DEF_FAVS.map(f => ({ ...f })), mine: saved && saved.mine || [],
-    penOnly: await pref('penOnly', false), fingerDraw: await pref('fingerDraw', false)
+    fingerDraw: await pref('fingerDraw', false), penSeen: await pref('penSeen', false),
+    zoom: await pref('zoom', { land: 1, port: 1 })
   };
 }
 let saveT = 0;
@@ -56,10 +57,10 @@ export class Toolbar {
         ${sizes ? sizes.map((w, i) => `<button type="button" class="szb${near(cur.w, w) ? ' on' : ''}" data-w="${w}" aria-label="Grosor ${i + 1}"><i style="width:${6 + i * 5}px;height:${6 + i * 5}px;${colorable && T.tool !== 'goma' ? `background:${cur.c}` : ''}"></i></button>`).join('') : ''}
         ${T.tool === 'goma' ? `<button type="button" class="chip" data-a="gmode">${cur.g === 'area' ? 'Por partes' : 'Trazo entero'}</button>` : ''}
       </div>
-      <span class="sep"></span>
+      ${T.tool === 'goma' ? '' : `<span class="sep"></span>
       <div class="tg favs">${T.favs.map((f, i) => `<button type="button" class="fav${this._isFav(f) ? ' on' : ''}" data-f="${i}" style="--tc:${f.c}" aria-label="Favorito ${esc(TOOL_DEF[f.t].n)}">${I[f.t]}<i style="background:${f.c};height:${Math.max(2, Math.min(9, f.w * (f.t === 'marcador' ? 1 : 1.2)))}px"></i></button>`).join('')}
         ${PENS.includes(T.tool) && !T.favs.some(f => this._isFav(f)) ? `<button type="button" class="tbtn sm" data-a="addfav" aria-label="Guardar como favorito" title="Guardar como favorito">${I.star}</button>` : ''}
-      </div></div>`;
+      </div>`}</div>`;
   }
   _isFav(f) { const T = this.T, c = T.cfg[f.t]; return T.tool === f.t && c.c === f.c && near(c.w, f.w); }
   _click(e) {

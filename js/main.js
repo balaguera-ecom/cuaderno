@@ -1,5 +1,5 @@
 /* Arranque: bloqueo, rutas entre pantallas, bloqueo automático y versión nueva. */
-import { st, on, openDB, lockNow, flush, pref } from './store.js';
+import { st, on, openDB, lockNow, flush, pref, setPref } from './store.js';
 import * as M from './model.js';
 import * as lock from './lock.js';
 import * as sync from './sync.js';
@@ -8,7 +8,8 @@ import { clearThumbs } from './thumbs.js';
 import { toast, modal, closePop, $ } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
+const NEWS = '1.1.0'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };
 let cur = null, seq = 0, lockAfter = 5, curtain = true, hiddenAt = 0;
@@ -67,12 +68,24 @@ async function opened(info = {}) {
     await modal({
       title: 'Así se usa', wide: true,
       body: `<ul class="tips">
-        <li><b>El Pencil escribe; los dedos mueven y hacen zoom.</b> Puedes apoyar la mano.</li>
+        <li><b>El Pencil escribe; los dedos mueven la hoja y hacen zoom.</b> Puedes apoyar la mano. Para escribir con el dedo, toca la mano de la barra.</li>
         <li><b>Toca con dos dedos para deshacer</b> y con tres para rehacer.</li>
         <li><b>Al terminar una línea, una caja o una flecha, deja la punta quieta</b> un momento y se endereza.</li>
         <li><b>Tu página de hoy aparece sola.</b> En Inicio están el calendario, tus cuadernos y tus proyectos.</li>
         <li><b>Para que Claude lo lea desde el Mac,</b> conecta GitHub en Ajustes.</li></ul>`,
       actions: [{ label: 'Empezar a escribir', primary: true, value: true }]
+    });
+    setPref('news', NEWS);
+  } else if (await pref('news', '') !== NEWS) {
+    setPref('news', NEWS);
+    await modal({
+      title: 'Novedades', wide: true,
+      body: `<ul class="tips">
+        <li><b>En horizontal, los lápices van en la barra de arriba:</b> ves más hoja.</li>
+        <li><b>El dedo mueve la hoja</b> y con dos dedos haces zoom. Para escribir con el dedo, toca la mano de la barra.</li>
+        <li><b>Al girar el iPad no pierdes el renglón,</b> y la app recuerda el zoom que usas en vertical y en horizontal.</li>
+        <li><b>Para ver la hoja completa,</b> toca el % de arriba → Ver la hoja entera.</li></ul>`,
+      actions: [{ label: 'Entendido', primary: true, value: true }]
     });
   }
 }
@@ -126,6 +139,13 @@ function registerSW() {
   if (local && !/[?&]sw=1/.test(location.search)) return;
   const had = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
+  /* el iPad deja la app abierta días: al volver a ella, mira si hay versión nueva (máximo cada 30 min) */
+  let checked = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || Date.now() - checked < 30 * 60e3) return;
+    checked = Date.now();
+    navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
+  });
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!had) return;
     toast('Hay una versión nueva de la app', { action: 'Actualizar', ms: 12000, onAction: async () => { if (st.dek) await flush(); location.reload(); } });

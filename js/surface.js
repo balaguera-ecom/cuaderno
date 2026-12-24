@@ -87,6 +87,15 @@ export class Surface {
     for (const it of sh.doc.items) if (isObj(it)) sh.lookup.set(it.id, it);
   }
   fitScale() { return this.mode === 'board' ? 1 : Math.max(.2, (this.W - 24) / 1000); }
+  /* zoom mínimo y máximo: en las hojas se puede alejar hasta ver una hoja entera */
+  _zr() {
+    if (this.mode === 'board') return [.1, 8];
+    const f = this.fitScale(), sh = this.sheets[0], ph = sh ? sh.h : 1414;
+    return [Math.min(f * .5, Math.max(.1, (this.H - 40) / ph)), f * 5];
+  }
+  _orient() { return innerWidth >= innerHeight ? 'land' : 'port'; }
+  /* zoom que la persona dejó en esta orientación (1 = ajustada al ancho) */
+  _z(or) { const z = this.o.zoom && this.o.zoom[or]; return z >= 1 && z <= 5 ? z : 1; }
   toWorld(px, py) { return [(px - this.v.x) / this.v.s, (py - this.v.y) / this.v.s]; }
   sheetAt(wx, wy) {
     if (this.mode === 'board') return this.sheets[0];
@@ -109,15 +118,15 @@ export class Surface {
   /* ---------- vista ---------- */
   clamp() {
     if (this.mode === 'board' || !this.W) return;
-    const v = this.v, f = this.fitScale();
-    v.s = Math.max(f * .5, Math.min(f * 5, v.s));
+    const v = this.v, [lo, hi] = this._zr();
+    v.s = Math.max(lo, Math.min(hi, v.s));
     const cw = 1000 * v.s;
     if (cw <= this.W) v.x = (this.W - cw) / 2; else v.x = Math.min(12, Math.max(this.W - cw - 12, v.x));
     const th = this.totalH * v.s, top = 16, bottom = this.H - th - this.H * .3;
     v.y = Math.min(top, Math.max(Math.min(top, bottom), v.y));
   }
   zoomAt(px, py, k) {
-    const v = this.v, lo = this.mode === 'board' ? .1 : this.fitScale() * .5, hi = this.mode === 'board' ? 8 : this.fitScale() * 5;
+    const v = this.v, [lo, hi] = this._zr();
     const ns = Math.max(lo, Math.min(hi, v.s * k)), kk = ns / v.s;
     v.x = px - (px - v.x) * kk; v.y = py - (py - v.y) * kk; v.s = ns;
     this.clamp(); this._viewChanged();
@@ -134,9 +143,16 @@ export class Surface {
         t = { s, x: (this.W - (b[2] - b[0]) * s) / 2 - b[0] * s, y: (this.H - (b[3] - b[1]) * s) / 2 - b[1] * s };
       }
     } else {
-      const s = this.fitScale(), i = this.currentSheet(), sh = this.sheets[i];
-      t = { s, x: (this.W - 1000 * s) / 2, y: sh ? 16 - sh.y * s : 16 };
+      const s = this.fitScale(), wy = (this.H / 2 - this.v.y) / this.v.s;
+      t = { s, x: (this.W - 1000 * s) / 2, y: this.H / 2 - wy * s };
     }
+    if (anim) this._animTo(t); else { Object.assign(this.v, t); this.clamp(); this._viewChanged(); }
+  }
+  fitPage(anim = true) {
+    if (this.mode === 'board') return this.fit(anim);
+    const sh = this.sheets[this.currentSheet()]; if (!sh) return;
+    const s = Math.min(this.fitScale(), Math.max(.1, (this.H - 32) / sh.h));
+    const t = { s, x: (this.W - sh.w * s) / 2, y: (this.H - sh.h * s) / 2 - sh.y * s };
     if (anim) this._animTo(t); else { Object.assign(this.v, t); this.clamp(); this._viewChanged(); }
   }
   flyTo(box) {
@@ -162,21 +178,35 @@ export class Surface {
     this.o.onZoom && this.o.onZoom(this.zoomPct());
     if (this.o.onScroll && this.mode !== 'board') { const i = this.currentSheet(); if (i !== this._lastSheet) { this._lastSheet = i; this.o.onScroll(i); } }
   }
-  _viewSaved() { this.o.onView && this.o.onView({ ...this.v }); }
+  _viewSaved() {
+    if (this.mode !== 'board' && this.W && this.o.onZoomPref) this.o.onZoomPref(this._orient(), Math.round(Math.max(1, this.v.s / this.fitScale()) * 100) / 100);
+    this.o.onView && this.o.onView({ ...this.v });
+  }
   resize(first) {
     const r = this.host.getBoundingClientRect();
     if (!r.width || !r.height) return;
-    const D = Math.min(devicePixelRatio || 1, 2), prevW = this.W, prevS = this.fitScale();
+    const D = Math.min(devicePixelRatio || 1, 2), prevW = this.W, prevH = this.H, prevF = this.fitScale(), pv = { ...this.v };
     const dprChanged = D !== this.DPR;
     this.W = r.width; this.H = r.height; this.DPR = D; this.R = null;
     for (const c of Object.values(this.cv)) { c.width = Math.round(this.W * D); c.height = Math.round(this.H * D); c.style.width = this.W + 'px'; c.style.height = this.H + 'px'; }
+    const or = this._orient();
     if (first || !prevW) {
       if (this.o.view && this.o.view.s) Object.assign(this.v, this.o.view);
       else if (this.mode === 'board') this.fit(false);
-      else { const s = this.fitScale(); Object.assign(this.v, { s, x: (this.W - 1000 * s) / 2, y: 16 }); if (this.o.startSheet) this.v.y = 16 - (this.sheets[this.o.startSheet]?.y || 0) * s; }
+      else {
+        const s = this.fitScale() * this._z(or), sh = this.sheets[this.o.startSheet || 0];
+        Object.assign(this.v, { s, x: 1000 * s <= this.W ? (this.W - 1000 * s) / 2 : 12, y: 16 - (sh ? sh.y : 0) * s });
+      }
     } else if (this.mode !== 'board' && prevW !== this.W) {
-      const rel = this.v.s / prevS; this.v.s = rel * this.fitScale();
+      /* lo último que escribiste, si estaba a la vista; si no, un punto cerca de arriba */
+      let ax = prevW / 2, ay = prevH * .35;
+      const L = this.lastInk;
+      if (L) { const sx = L[0] * pv.s + pv.x, sy = L[1] * pv.s + pv.y; if (sx >= 0 && sx <= prevW && sy >= 0 && sy <= prevH) { ax = sx; ay = sy; } }
+      const wx = (ax - pv.x) / pv.s, wy = (ay - pv.y) / pv.s, fy = Math.max(.15, Math.min(.7, ay / prevH));
+      const s = or !== this._or ? this.fitScale() * this._z(or) : pv.s / prevF * this.fitScale();
+      this.v.s = s; this.v.x = this.W * (ax / prevW) - wx * s; this.v.y = this.H * fy - wy * s;
     }
+    this._or = or;
     this.clamp();
     if (first || dprChanged) { this._clearTiles(); this.rs = this.v.s; }
     else if (Math.abs(this.v.s - this.rs) > 1e-9) this._rescale(true);
@@ -388,7 +418,7 @@ export class Surface {
     const T = this.tools;
     if (e.pointerType === 'pen') {
       e.preventDefault(); diag.pen++;
-      if (!T.penOnly && !T.fingerDraw) { T.penOnly = true; this.o.onPenOnly && this.o.onPenOnly(true); }
+      if (!T.penSeen) { T.penSeen = true; this.o.onPenSeen && this.o.onPenSeen(); }
       this.penDown = true;
       for (const t of this.touches.values()) t.palm = true;
       this._cancelLong(); this._dropGesture();
@@ -405,7 +435,7 @@ export class Surface {
       if (this.gesture) this.gesture.add = performance.now();
       const g = this._good();
       if (g.length >= 2) { if (this.act && this.act.touch) this._abort(); this._cancelLong(); this._gStart(); return; }
-      if (T.penOnly || T.tool === 'mano') { this._gStart(); this._armLong(e); return; }
+      if (!T.fingerDraw || T.tool === 'mano') { this._gStart(); this._armLong(e); return; }
       if (this.act) return;
       this._start(e); if (this.act) this.act.touch = true;
       return;
@@ -477,7 +507,7 @@ export class Surface {
         if (!this._good().length) {
           const g = this.gesture; this.gesture = null;
           if (this._tapOk(g)) { diag.gest++; if (g.n === 2) this.undo(); else if (g.n >= 3) this.redo(); else this._tap(e); }
-          else if (g.n === 1) this._inertia(g);
+          else if (g.n === 1) { this._inertia(g); if (g.moved > 30 && this.o.onPan) this.o.onPan(); }
           this._viewSaved();
         } else this._gStart();
       }
@@ -530,18 +560,25 @@ export class Surface {
     if (!this.gesture) this.gesture = { t: now, add: now, n: 0, moved: 0, v0: { ...this.v }, hist: [] };
     this.gesture.n = Math.max(this.gesture.n, p.length);
     this.gesture.c = cen(p); this.gesture.d = spread(p); this.gesture.nf = p.length;
+    this.gesture.lock = null; this.gesture.ax = this.gesture.ay = 0;
   }
   _gMove() {
     if (this.penDown || !this.gesture) return;
     const p = this._good(); if (!p.length) return;
     const g = this.gesture;
     if (p.length !== g.nf) { this._gStart(); return; }
-    const c = cen(p), d = spread(p), dx = c.x - g.c.x, dy = c.y - g.c.y;
+    const c = cen(p), d = spread(p);
+    let dx = c.x - g.c.x, dy = c.y - g.c.y;
     g.moved += Math.hypot(dx, dy) + (d && g.d ? Math.abs(d - g.d) : 0);
+    if (p.length === 1 && this.mode !== 'board') {
+      if (!g.lock) { g.ax = (g.ax || 0) + dx; g.ay = (g.ay || 0) + dy; const ax = Math.abs(g.ax), ay = Math.abs(g.ay); if (Math.hypot(ax, ay) > 10) g.lock = ax > ay * 1.7 ? 'x' : ay > ax * 1.7 ? 'y' : 'free'; }
+      if (g.lock === 'x') dy = 0; else if (g.lock === 'y') dx = 0;
+    }
     this.v.x += dx; this.v.y += dy;
     if (p.length >= 2 && d && g.d) { const r = this.R || (this.R = this.host.getBoundingClientRect()); this.zoomAt(c.x - r.left, c.y - r.top, d / g.d); diag.pinch++; }
     else { this.clamp(); this._viewChanged(); }
-    g.hist.push([performance.now(), c.x, c.y]); if (g.hist.length > 6) g.hist.shift();
+    g.px = (g.px || 0) + dx; g.py = (g.py || 0) + dy;
+    g.hist.push([performance.now(), g.px, g.py]); if (g.hist.length > 6) g.hist.shift();
     g.c = c; g.d = d;
   }
   _dropGesture() {
@@ -692,6 +729,7 @@ export class Surface {
     const s = a.s, sh = a.sh;
     const before = sh.doc.items.slice();
     sh.doc.items.push(s);
+    { const b = strokeBox(s); this.lastInk = [sh.x + (b[0] + b[2]) / 2, sh.y + b[3]]; }
     this._record(sh, before, { fast: true });
     this._clear(this.live);
     if (this.mode !== 'board' && sh === this.sheets[this.sheets.length - 1]) { const b = strokeBox(s); if (b[3] > sh.h * .8) this.o.onNearEnd && this.o.onNearEnd(sh); }
