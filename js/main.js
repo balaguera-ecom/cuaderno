@@ -5,11 +5,11 @@ import * as lock from './lock.js';
 import * as sync from './sync.js';
 import { loadTools } from './toolbar.js';
 import { clearThumbs } from './thumbs.js';
-import { toast, modal, closePop, $, sleep, bio } from './ui.js';
+import { toast, modal, closePop, $, sleep } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.2.1';
-const NEWS = '1.2.0'; /* sube este número para mostrar «Novedades» una vez */
+const VERSION = '1.2.2';
+const NEWS = '1.2.2'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };
 let cur = null, seq = 0, lockAfter = 0, idleLock = 5, curtain = true, hiddenAt = 0, lastAct = Date.now(), lockTok = 0;
@@ -87,10 +87,8 @@ async function opened(info = {}) {
     await modal({
       title: 'Novedades', wide: true,
       body: `<ul class="tips">
-        <li><b>Tinta nueva:</b> el lápiz tiene textura de grafito y los bordes salen lisos, también en lo que ya habías escrito.</li>
-        <li><b>El resaltador ya no deja huecos,</b> aunque lo pases rápido.</li>
-        <li><b>Más privado:</b> al cambiar de app o bloquear el iPad se cierra enseguida, y si lo dejas abierto sin tocarlo, a los 5 minutos. Se abre con ${bio().name} o con la contraseña. Los tiempos se cambian en Ajustes.</li>
-        <li><b>Otra hoja:</b> al final de la hoja, súbela un poco más y suelta, o toca «Agregar hoja». En los cuadernos funciona igual.</li></ul>`,
+        <li><b>Tinta más lisa:</b> la pluma y el bolígrafo ya no salen con el borde en escalones, también en lo que ya habías escrito.</li>
+        <li><b>El borrador borra todo el camino,</b> aunque lo pases rápido o borres varias cosas seguidas.</li></ul>`,
       actions: [{ label: 'Entendido', primary: true, value: true }]
     });
   }
