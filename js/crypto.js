@@ -1,7 +1,7 @@
 /* Cifrado. Todo sale del iPad ya cifrado con tu contraseña: GitHub y la copia de seguridad
    solo guardan datos ilegibles. AES-256-GCM con la llave del cuaderno; esa llave se guarda
    envuelta con tu contraseña (PBKDF2-SHA256), con el código de recuperación y, en este iPad,
-   con Face ID o con tu código de 6 números. El mismo formato lo lee la herramienta del Mac. */
+   con Touch ID / Face ID o con tu código de 6 números. El mismo formato lo lee la herramienta del Mac. */
 
 const te = new TextEncoder(), td = new TextDecoder();
 const S = crypto.subtle;
@@ -109,8 +109,8 @@ export async function gitSha(u8) {
   return hex(new Uint8Array(h));
 }
 
-/* ---- Face ID / huella (WebAuthn con la extensión PRF) ----
-   Una llave de acceso del iPad entrega un secreto solo después de Face ID; con él se abre la llave.
+/* ---- Touch ID / Face ID (WebAuthn con la extensión PRF) ----
+   Una llave de acceso del iPad entrega un secreto solo después de la huella o la cara; con él se abre la llave.
    Si el iPad no lo permite, se usa el código de 6 números. */
 const PRF_SALT = te.encode('cuaderno-prf-v1/cuaderno-prf-v1/'); // 32 bytes
 export function prfMaybe() {
@@ -137,7 +137,7 @@ export async function prfRegister() {
     extensions: { prf: { eval: { first: PRF_SALT } } }
   } });
   const ext = cred.getClientExtensionResults ? cred.getClientExtensionResults() : {};
-  if (!ext.prf || ext.prf.enabled === false) throw new Error('Este iPad no permite Face ID en apps web todavía');
+  if (!ext.prf || ext.prf.enabled === false) throw new Error('Este iPad no permite Touch ID ni Face ID en apps web todavía');
   const id = new Uint8Array(cred.rawId);
   const first = ext.prf.results && ext.prf.results.first;
   return { id: b64.enc(id), secret: first ? new Uint8Array(first) : null };
@@ -150,7 +150,7 @@ export async function prfGet(idB64) {
     extensions: { prf: { eval: { first: PRF_SALT } } }
   } });
   const r = a.getClientExtensionResults ? a.getClientExtensionResults() : {};
-  if (!r.prf || !r.prf.results || !r.prf.results.first) throw new Error('Face ID no entregó la llave');
+  if (!r.prf || !r.prf.results || !r.prf.results.first) throw new Error('El iPad no entregó la llave');
   return new Uint8Array(r.prf.results.first);
 }
 async function prfKek(secret) {

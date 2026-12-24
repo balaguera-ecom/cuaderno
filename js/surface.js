@@ -3,8 +3,11 @@
 import { PENS, DESK, PAPER_BG, NOTE_COLORS, COLORS, drawPaper, drawItem, drawStroke, ordered, itemBox, boxHit, unionBox, strokeBox, strokePad, arrowEnds, contentBox, PI2 } from './ink.js';
 import { recognize, lineP } from './shapes.js';
 import { touchDoc, uid, on as onStore, addImage } from './store.js';
+import { I } from './ui.js';
 
 const TILE = 512, GAP = 48, MAXT = 96, PALM = 90;
+/* subir la hoja más allá del final: cuánto se estira la vista y desde dónde, al soltar, se agrega una hoja */
+const PULL_MAX = 130, PULL_ARM = 70;
 export const diag = { pen: 0, cancel: 0, palm: 0, gest: 0, hover: false, pr: 0, co: false, np: false, tw: null, pinch: 0, rate: 0 };
 
 const cen = p => { let x = 0, y = 0; for (const q of p) { x += q.x; y += q.y; } return { x: x / p.length, y: y / p.length }; };
@@ -35,6 +38,13 @@ export class Surface {
     this.live = this.cv.live.getContext('2d', { desynchronized: true });
     this.pred = this.cv.pred.getContext('2d', { desynchronized: true });
     this.menu = document.createElement('div'); this.menu.className = 'selmenu'; this.menu.hidden = true; host.appendChild(this.menu);
+    this.over = 0; this._pullSt = '';
+    if (this.mode !== 'board' && o.onAddSheet) {
+      this.addEl = document.createElement('button'); this.addEl.type = 'button'; this.addEl.className = 'addsheet'; this.addEl.hidden = true;
+      this.addEl.innerHTML = `${I.plus}<span></span>`; host.appendChild(this.addEl);
+      this.addEl.addEventListener('click', e => { e.stopPropagation(); this.o.onAddSheet && this.o.onAddSheet('boton'); });
+      this._pullUI();
+    }
     if (this.mode === 'board') {
       this.mm = document.createElement('canvas'); this.mm.className = 'minimap'; this.mm.hidden = true; host.appendChild(this.mm);
       this.mmCtx = this.mm.getContext('2d');
@@ -74,7 +84,7 @@ export class Surface {
       return sh;
     });
     this.totalH = Math.max(0, y - GAP);
-    if (!quiet) { this.clamp(); this.invalidateAll(); }
+    if (!quiet) { this.clamp(); this.invalidateAll(); this._endUI(); }
   }
   addSheet(s) {
     const list = this.sheets.map(sh => ({ id: sh.id, doc: sh.doc, header: sh.header, sub: sh.sub }));
@@ -122,9 +132,10 @@ export class Surface {
     v.s = Math.max(lo, Math.min(hi, v.s));
     const cw = 1000 * v.s;
     if (cw <= this.W) v.x = (this.W - cw) / 2; else v.x = Math.min(12, Math.max(this.W - cw - 12, v.x));
-    const th = this.totalH * v.s, top = 16, bottom = this.H - th - this.H * .3;
-    v.y = Math.min(top, Math.max(Math.min(top, bottom), v.y));
+    v.y = Math.min(16, Math.max(this._yMin() - (this.over || 0), v.y));
   }
+  /* lo más abajo que se puede bajar: el final de la última hoja queda a un 70 % de la pantalla */
+  _yMin() { return Math.min(16, this.H - this.totalH * this.v.s - this.H * .3); }
   zoomAt(px, py, k) {
     const v = this.v, [lo, hi] = this._zr();
     const ns = Math.max(lo, Math.min(hi, v.s * k)), kk = ns / v.s;
@@ -172,7 +183,7 @@ export class Surface {
     this.inert = requestAnimationFrame(step);
   }
   _viewChanged() {
-    this._schedule();
+    this._schedule(); this._endUI();
     clearTimeout(this._st);
     if (Math.abs(this.v.s - this.rs) > 1e-9) this._st = setTimeout(() => this._rescale(), 170);
     this.o.onZoom && this.o.onZoom(this.zoomPct());
@@ -207,7 +218,7 @@ export class Surface {
       this.v.s = s; this.v.x = this.W * (ax / prevW) - wx * s; this.v.y = this.H * fy - wy * s;
     }
     this._or = or;
-    this.clamp();
+    this.clamp(); this._endUI();
     if (first || dprChanged) { this._clearTiles(); this.rs = this.v.s; }
     else if (Math.abs(this.v.s - this.rs) > 1e-9) this._rescale(true);
     this._mmSoon();
@@ -391,7 +402,7 @@ export class Surface {
   _bind() {
     const h = this.host, ls = this._ls = [];
     const add = (t, ev, fn, opt) => { t.addEventListener(ev, fn, opt); ls.push([t, ev, fn, opt]); };
-    const onUI = e => e.target.closest && e.target.closest('.selmenu,.minimap');
+    const onUI = e => e.target.closest && e.target.closest('.selmenu,.minimap,.addsheet');
     for (const k of ['touchstart', 'touchmove']) add(h, k, e => { if (!onUI(e) && e.cancelable) e.preventDefault(); }, { passive: false });
     add(h, 'pointerdown', e => { if (onUI(e)) return; this._down(e); });
     add(h, 'pointermove', e => this._move(e));
@@ -483,7 +494,7 @@ export class Surface {
     }
     if (this.panning) {
       if (e.pointerId !== this.panning.id) return;
-      this.v.x += e.clientX - this.panning.x; this.v.y += e.clientY - this.panning.y;
+      this.v.x += e.clientX - this.panning.x; this._panY(e.clientY - this.panning.y, this.panning);
       this.panning.x = e.clientX; this.panning.y = e.clientY;
       this.clamp(); this._viewChanged(); return;
     }
@@ -507,6 +518,7 @@ export class Surface {
         if (!this._good().length) {
           const g = this.gesture; this.gesture = null;
           if (this._tapOk(g)) { diag.gest++; if (g.n === 2) this.undo(); else if (g.n >= 3) this.redo(); else this._tap(e); }
+          else if (this.over) this._pullEnd();
           else if (g.n === 1) { this._inertia(g); if (g.moved > 30 && this.o.onPan) this.o.onPan(); }
           this._viewSaved();
         } else this._gStart();
@@ -514,7 +526,7 @@ export class Surface {
       return;
     }
     if (e.pointerType === 'pen') { this.penDown = false; this.penUpAt = performance.now(); }
-    if (this.panning && e.pointerId === this.panning.id) { this.panning = null; this._viewSaved(); return; }
+    if (this.panning && e.pointerId === this.panning.id) { this.panning = null; if (this.over) this._pullEnd(); this._viewSaved(); return; }
     if (this.act && this.act.pid === e.pointerId) this._finish();
   }
   _cancel(e) {
@@ -522,7 +534,7 @@ export class Surface {
       this.touches.delete(e.pointerId);
       if (this.long && this.long.pid === e.pointerId) this._cancelLong();
       const a = this.act; if (a && a.touch && a.pid === e.pointerId) this._abort();
-      if (!this._good().length) this.gesture = null;
+      if (!this._good().length) { this.gesture = null; this._pullReset(); }
       return;
     }
     diag.cancel++; this._up(e);
@@ -560,7 +572,8 @@ export class Surface {
     if (!this.gesture) this.gesture = { t: now, add: now, n: 0, moved: 0, v0: { ...this.v }, hist: [] };
     this.gesture.n = Math.max(this.gesture.n, p.length);
     this.gesture.c = cen(p); this.gesture.d = spread(p); this.gesture.nf = p.length;
-    this.gesture.lock = null; this.gesture.ax = this.gesture.ay = 0;
+    this.gesture.lock = null; this.gesture.ax = this.gesture.ay = 0; this.gesture.ry = null;
+    if (p.length > 1) this._pullReset();
   }
   _gMove() {
     if (this.penDown || !this.gesture) return;
@@ -574,7 +587,8 @@ export class Surface {
       if (!g.lock) { g.ax = (g.ax || 0) + dx; g.ay = (g.ay || 0) + dy; const ax = Math.abs(g.ax), ay = Math.abs(g.ay); if (Math.hypot(ax, ay) > 10) g.lock = ax > ay * 1.7 ? 'x' : ay > ax * 1.7 ? 'y' : 'free'; }
       if (g.lock === 'x') dy = 0; else if (g.lock === 'y') dx = 0;
     }
-    this.v.x += dx; this.v.y += dy;
+    this.v.x += dx;
+    if (p.length === 1) this._panY(dy, g); else this.v.y += dy;
     if (p.length >= 2 && d && g.d) { const r = this.R || (this.R = this.host.getBoundingClientRect()); this.zoomAt(c.x - r.left, c.y - r.top, d / g.d); diag.pinch++; }
     else { this.clamp(); this._viewChanged(); }
     g.px = (g.px || 0) + dx; g.py = (g.py || 0) + dy;
@@ -584,8 +598,43 @@ export class Surface {
   _dropGesture() {
     const g = this.gesture; if (!g) return;
     const dt = performance.now() - g.t;
+    this.over = 0; this._pullUI();
     if (dt < 450 || (g.n === 1 && dt < 1200)) { Object.assign(this.v, g.v0); this.clamp(); this._viewChanged(); }
     this.gesture = null;
+  }
+  /* mover en vertical. Pasado el final de la última hoja la vista se estira con resistencia;
+     si se estira lo suficiente, al soltar se agrega una hoja (como en GoodNotes) */
+  _panY(dy, g) {
+    if (!this.addEl) { this.v.y += dy; return; }
+    const lo = this._yMin(), raw = (g.ry ?? this.v.y) + dy;
+    if (raw < lo) { this.over = PULL_MAX * (1 - Math.exp(-(lo - raw) / PULL_MAX)); this.v.y = lo - this.over; g.ry = raw; }
+    else { this.over = 0; this.v.y = raw; g.ry = null; }
+    this._pullUI();
+  }
+  _pullEnd() {
+    const armed = this.over >= PULL_ARM, y = this.v.y + this.over;
+    this.over = 0; this._pullUI();
+    this._animTo({ s: this.v.s, x: this.v.x, y });
+    if (armed && this.o.onAddSheet) this.o.onAddSheet('deslizar');
+  }
+  _pullReset() { if (!this.over) return; this.over = 0; this._pullUI(); this.clamp(); this._viewChanged(); }
+  _pullUI() {
+    const b = this.addEl; if (!b) return;
+    const st = this.over >= PULL_ARM ? 'armed' : this.over > 4 ? 'pull' : '';
+    if (st === this._pullSt && b.lastChild.textContent) return;
+    this._pullSt = st;
+    b.classList.toggle('pull', st === 'pull'); b.classList.toggle('armed', st === 'armed');
+    const what = this.o.addLabel || 'hoja';
+    b.lastChild.textContent = st === 'armed' ? `Suelta para agregar ${what}` : st === 'pull' ? `Sigue subiendo para agregar ${what}` : `Agregar ${what}`;
+  }
+  /* el botón va pegado debajo de la última hoja y se ve solo cuando ese final está en pantalla */
+  _endUI() {
+    const b = this.addEl; if (!b || !this.W) return;
+    const sh = this.sheets[this.sheets.length - 1]; if (!sh) { b.hidden = true; return; }
+    const v = this.v, x = v.x + (sh.x + sh.w / 2) * v.s, y = v.y + (sh.y + sh.h) * v.s + 14;
+    const show = y < this.H - 30;
+    if (b.hidden === show) b.hidden = !show;
+    if (show) b.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translateX(-50%)`;
   }
   _tapOk(g) { const now = performance.now(); return now - g.t < 300 && g.moved < 12 && g.add - g.t < 160 && !this.penDown && now - this.penUpAt > 800; }
   _tap(e) { if (this.selection) { const [sx, sy] = this.local(e); if (!this._selHit(sx, sy)) this.clearSelection(); } }
@@ -646,18 +695,20 @@ export class Surface {
     this.recent = []; this.evr.t = 0;
     const s = { k: 's', id: uid(), t: T.tool, c: cfg.c, w: cfg.w, p: [], seed: (Math.random() * 1e9) | 0 };
     if (this.mode === 'board') { const n = this._noteAt(sh, lx, ly); if (n) s.on = n.id; }
-    this.act = { type: 'stroke', pid: e.pointerId, touch: e.pointerType === 'touch', sh, s, drawn: 1, straight: null };
+    this.act = { type: 'stroke', pid: e.pointerId, touch: e.pointerType === 'touch', sh, s, pred: null, straight: null };
     this.lastT = e.timeStamp;
     s.p.push(this._pt(e, sh, null));
     this.holdAt = this.local(e); this._arm();
     this._clear(this.live); this._paint();
   }
+  /* el trazo en vivo se redibuja entero (con el pedacito predicho al final) en una sola figura:
+     así se ve igual que cuando queda guardado, sin uniones ni partes más oscuras */
   _paint() {
     const a = this.act; if (!a || a.type !== 'stroke') return;
-    const s = a.s, c = this.live;
-    if (s.t === 'marcador' || a.straight) { this._clear(c); c.save(); this._setT(c, a.sh); this._clip(c, a.sh); drawStroke(c, s, 1, !!a.straight); c.restore(); a.drawn = s.p.length; return; }
-    c.save(); this._setT(c, a.sh); this._clip(c, a.sh); drawStroke(c, s, a.drawn, false); c.restore();
-    a.drawn = s.p.length;
+    const s = a.s, c = this.live, q = !a.straight && a.pred;
+    this._clear(c); c.save(); this._setT(c, a.sh); this._clip(c, a.sh);
+    drawStroke(c, q && q.length ? { t: s.t, c: s.c, w: s.w, p: s.p.concat(q) } : s);
+    c.restore();
   }
   _moveStroke(e) {
     const a = this.act, s = a.s;
@@ -675,13 +726,14 @@ export class Surface {
     }
     const L = this.local(e);
     if (!a.straight && Math.hypot(L[0] - this.holdAt[0], L[1] - this.holdAt[1]) > 4) { this.holdAt = L; this._arm(); }
-    this._paint(); this._predict(e);
+    this._predict(e); this._paint();
   }
   /* predicción: dibuja por adelantado el pedacito que viene, para que la tinta vaya pegada a la punta */
   _predict(e) {
-    this._clear(this.pred);
-    const a = this.act; if (!a || a.type !== 'stroke' || a.straight || a.s.p.length < 2) return;
-    const s = a.s, P = s.p, n = P.length, L = P[n - 1], sc = this.v.s, Q = [];
+    const a = this.act; if (!a || a.type !== 'stroke') return;
+    a.pred = null;
+    if (a.straight || a.s.p.length < 2) return;
+    const P = a.s.p, L = P[P.length - 1], sc = this.v.s, Q = [];
     const pe = e && typeof e.getPredictedEvents === 'function' ? e.getPredictedEvents() : null;
     if (pe && pe.length) {
       diag.np = true;
@@ -699,11 +751,7 @@ export class Surface {
       if (acc + d > cap) { const k = (cap - acc) / (d || 1); if (k > 0) out.push([pv[0] + (q[0] - pv[0]) * k, pv[1] + (q[1] - pv[1]) * k, q[2], q[3]]); break; }
       acc += d; out.push(q); pv = q;
     }
-    if (!out.length) return;
-    const c = this.pred; c.save(); this._setT(c, a.sh); this._clip(c, a.sh);
-    if (s.t === 'marcador' || s.t === 'lapiz') drawStroke(c, { t: s.t, c: s.c, w: s.w, seed: s.seed + n, p: [L, ...out] }, 1, true);
-    else drawStroke(c, { t: s.t, c: s.c, w: s.w, seed: s.seed, off: n - 2, p: [P[n - 2], L, ...out] }, 2, true);
-    c.restore();
+    a.pred = out;
   }
   _hover(e) {
     diag.hover = true; this._clear(this.pred);
@@ -719,7 +767,7 @@ export class Surface {
     const a = this.act; if (!a || a.type !== 'stroke' || a.straight) return;
     const r = recognize(a.s.p, this.v.s); if (!r) return;
     a.s.p = r.p; a.straight = r.line ? 'line' : 'shape';
-    a.avg = r.p[0][2];
+    a.avg = r.p[0][2]; a.pred = null;
     this.o.toast && this.o.toast(r.name);
     this._clear(this.pred); this._paint();
   }

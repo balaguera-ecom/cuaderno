@@ -39,6 +39,7 @@ export class Editor {
       mode: o.board ? 'board' : 'doc', sheets: o.sheets, tools: this.T, view: o.view, startSheet: o.startSheet,
       onChange: d => o.onChange && o.onChange(d, this),
       onNearEnd: sh => o.onNearEnd && o.onNearEnd(sh, this),
+      onAddSheet: o.onAddSheet ? how => o.onAddSheet(this, how) : null, addLabel: o.addLabel,
       onZoom: p => { this.zoomEl.textContent = p + '%'; },
       onHistory: (u, r) => { undo.disabled = !u; redo.disabled = !r; },
       onView: v => o.onView && o.onView(v),

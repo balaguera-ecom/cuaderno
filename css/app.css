@@ -194,6 +194,11 @@ body.locked #app { visibility: hidden; }
 .selmenu .sw1 { width: 34px; padding: 0; display: grid; place-items: center; }
 .selmenu .sw1::after { content: ''; width: 22px; height: 22px; border-radius: 50%; background: var(--c); box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.5); }
 .minimap { position: absolute; right: 12px; bottom: calc(12px + var(--sab)); z-index: 4; width: 180px; height: 120px; border-radius: 12px; border: 1px solid var(--line); box-shadow: 0 10px 24px -14px rgba(0,0,0,.5); touch-action: none; background: #fdfcf8; }
+.addsheet { position: absolute; left: 0; top: 0; z-index: 3; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px 0 14px; border-radius: 22px; border: 1px solid var(--line); background: var(--pan); color: var(--ink); font: 600 15px var(--ui); white-space: nowrap; box-shadow: 0 8px 20px -14px rgba(0,0,0,.45); touch-action: manipulation; transition: background .15s, color .15s, border-color .15s; }
+.addsheet .i { width: 20px; height: 20px; }
+.addsheet:active { background: var(--soft); }
+.addsheet.pull { color: var(--acc); border-color: var(--acc); }
+.addsheet.armed { background: var(--acc); color: #fff; border-color: var(--acc); }
 .drawer { width: 340px; flex: none; background: var(--pan); border-left: 1px solid var(--line); overflow: auto; padding: 0 18px 24px; }
 .drawer .dh { position: sticky; top: 0; background: var(--pan); display: flex; align-items: center; justify-content: space-between; min-height: 54px; z-index: 1; }
 .drawer .db { font-size: 15.5px; }

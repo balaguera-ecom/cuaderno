@@ -44,6 +44,7 @@ export const I = {
   star: S('<path d="M12 4l2.4 5 5.3.6-4 3.6 1.1 5.3L12 15.8l-4.8 2.7 1.1-5.3-4-3.6 5.3-.6z"/>'),
   search: S('<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>'),
   key: S('<circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20M17 12v3M20 12v2.5"/>'),
+  huella: S('<path d="M5 15.5V12a7 7 0 0112.6-4.2"/><path d="M19 12v1.2c0 2.3-.5 4.5-1.4 6.5"/><path d="M8.6 18.8c.4-1.2.6-2.5.6-3.8v-3a2.8 2.8 0 015.6 0v1.6"/><path d="M14.8 16.6c-.2 1.4-.6 2.8-1.2 4"/><path d="M12 12v2.8c0 2-.5 3.9-1.4 5.7"/>'),
   face: S('<path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2"/><path d="M9 9.5v1.5M15 9.5v1.5M12 9.5V13h-1M9.5 15.5a3.5 3.5 0 005 0"/>'),
   download: S('<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/>'),
   upload: S('<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5"/><path d="M5 19.5h14"/>'),
@@ -62,6 +63,19 @@ export const I = {
   mano: S('<path d="M8 12.5V6.8a1.4 1.4 0 012.8 0V11M10.8 10.5V5.3a1.4 1.4 0 012.8 0v5.2M13.6 10.5V6.3a1.4 1.4 0 012.8 0V12M16.4 9.8a1.4 1.4 0 012.8 0v4.7a6 6 0 01-6 6h-1.5a6 6 0 01-4.9-2.6L4 14.2a1.5 1.5 0 012.3-1.9L8 14.2"/>'),
   dedo: S('<path d="M9.4 13.2V4.9a1.45 1.45 0 012.9 0v6.6M12.3 10.9a1.45 1.45 0 012.9 0v1.3M15.2 11.7a1.45 1.45 0 012.9 0v3.1a6 6 0 01-6 6h-1.2a6 6 0 01-4.9-2.6L3.9 15.3a1.5 1.5 0 012.3-1.9l3.2 2.9"/><path d="M14.6 6.1c.9-1.3 1.8-1.3 2.4 0s1.5 1.3 2.4 0"/>')
 };
+
+/* cómo se abre este aparato con el cuerpo. La web no lo dice: se deduce del tamaño de la pantalla.
+   iPad Pro con Face ID: 834×1194, 834×1210 y 1032×1376; 1024×1366 lo comparten modelos con huella y con cara. */
+export function bio() {
+  const w = Math.min(screen.width, screen.height), h = Math.max(screen.width, screen.height), ua = navigator.userAgent;
+  let n = 'Touch ID';
+  if (/iPhone|iPod/.test(ua)) n = (w === 375 && h === 667) || (w === 414 && h === 736) || w === 320 ? 'Touch ID' : 'Face ID';
+  else if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) {
+    const k = w + 'x' + h;
+    n = ['834x1194', '834x1210', '1032x1376'].includes(k) ? 'Face ID' : k === '1024x1366' ? 'Touch ID o Face ID' : 'Touch ID';
+  }
+  return { name: n, icon: n === 'Face ID' ? I.face : I.huella, sub: n === 'Face ID' ? 'Con tu cara' : n === 'Touch ID' ? 'Con tu huella' : 'Con tu huella o tu cara' };
+}
 
 /* ---- avisos cortos ---- */
 let toastEl = null, toastT = 0;

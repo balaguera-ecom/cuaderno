@@ -27,7 +27,10 @@ export const LINE0 = 150, LINE_STEP = 36, MARGIN_X = 80;
 export function rng(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
 
-/* ---- trazos ---- */
+/* ---- trazos ----
+   Cada trazo es UNA sola figura: círculos a lo largo del recorrido, unidos por sus tangentes
+   (cápsulas), que se rellena de una vez. Así el borde queda liso a cualquier zoom, sin costuras,
+   sin huecos en las curvas cerradas y sin partes más oscuras donde el trazo se cruza consigo mismo. */
 export function wAt(s, i) {
   const p = s.p[i], q = s.p[i - 1] || p, pr = p[2];
   switch (s.t) {
@@ -43,41 +46,97 @@ function path(c, P) {
   for (let i = 1; i < P.length - 1; i++) { const m = mid(P[i], P[i + 1]); c.quadraticCurveTo(P[i][0], P[i][1], m[0], m[1]); }
   const L = P[P.length - 1]; c.lineTo(L[0], L[1]);
 }
-function grain(c, s, from, fast) {
-  const P = s.p; c.fillStyle = s.c;
-  if (fast) { c.globalAlpha = .7; c.strokeStyle = s.c; c.lineWidth = s.w * .8; c.lineCap = 'round'; c.lineJoin = 'round'; path(c, P); c.stroke(); return; }
-  const dab = (x, y, b, r, k) => {
-    const tilt = 1 + Math.max(0, 1 - (b[3] ?? 1.4) / 1.5708) * 2.4; const rad = s.w * (.35 + .5 * b[2]) * tilt / 2;
-    const al = Math.min(.85, (.2 + .6 * b[2]) / tilt * 1.1); const dot = Math.max(.7, s.w * .18);
-    for (let j = 0; j < k; j++) { const ang = r() * PI2, d = Math.sqrt(r()) * rad; c.globalAlpha = al * (.35 + r() * .65); c.fillRect(x + Math.cos(ang) * d - dot / 2, y + Math.sin(ang) * d - dot / 2, dot, dot); }
-    return rad;
-  };
-  if (P.length === 1) { dab(P[0][0], P[0][1], P[0], rng(s.seed), 12); return; }
-  for (let i = Math.max(1, from); i < P.length; i++) {
-    const a = P[i - 1], b = P[i], r = rng(s.seed + i * 7919); const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const tilt = 1 + Math.max(0, 1 - (b[3] ?? 1.4) / 1.5708) * 2.4; const rad = s.w * (.35 + .5 * b[2]) * tilt / 2;
-    const n = Math.max(1, Math.ceil(len / Math.max(.6, rad * .35)));
-    for (let k = 0; k < n; k++) { const t = k / n; dab(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, b, r, 3); }
+/* qué tan acostado va el Pencil: 1 = normal; más = trazo más ancho y más claro, como al sombrear */
+const tiltK = q => 1 + Math.max(0, (.8 - (q[3] ?? 1.4)) / .8) * 2.6;
+function radii(s) {
+  const P = s.p, n = P.length, R = new Float32Array(n);
+  if (s.t === 'marcador') { R.fill(s.w * 1.6); return R; }
+  if (s.t === 'lapiz') for (let i = 0; i < n; i++) R[i] = s.w * (.26 + .34 * P[i][2]) * tiltK(P[i]) / 2 + .25;
+  else for (let i = 0; i < n; i++) R[i] = wAt(s, i) / 2;
+  /* suaviza los saltos de presión de un punto al siguiente */
+  for (let k = s.t === 'pluma' ? 3 : 2; k > 0 && n > 2; k--) { let prev = R[0]; for (let i = 1; i < n - 1; i++) { const cur = R[i]; R[i] = (prev + 2 * cur + R[i + 1]) / 4; prev = cur; } }
+  return R;
+}
+/* recorrido suavizado (curvas por los puntos medios, como siempre) en pasos cortos: x, y, radio */
+function spine(P, R, step, minD, turn) {
+  const Q = [P[0]], QR = [R[0]];
+  for (let i = 1; i < P.length; i++) {
+    const l = Q[Q.length - 1];
+    if (i === P.length - 1 || Math.hypot(P[i][0] - l[0], P[i][1] - l[1]) >= minD) { Q.push(P[i]); QR.push(R[i]); }
+    else if (R[i] > QR[QR.length - 1]) QR[QR.length - 1] = R[i];
+  }
+  const n = Q.length, S = [Q[0][0], Q[0][1], QR[0]];
+  if (n === 1) return S;
+  let ax = Q[0][0], ay = Q[0][1], ar = QR[0];
+  for (let i = 1; i < n - 1; i++) {
+    const cx = Q[i][0], cy = Q[i][1], cr = QR[i], bx = (cx + Q[i + 1][0]) / 2, by = (cy + Q[i + 1][1]) / 2, br = (cr + QR[i + 1]) / 2;
+    const ux = cx - ax, uy = cy - ay, vx = bx - cx, vy = by - cy, ang = Math.abs(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy));
+    const m = Math.max(1, Math.ceil((Math.hypot(ux, uy) + Math.hypot(vx, vy)) / step), Math.ceil(ang / turn));
+    for (let j = 1; j <= m; j++) { const t = j / m, u = 1 - t, a = u * u, b = 2 * u * t, d = t * t; S.push(a * ax + b * cx + d * bx, a * ay + b * cy + d * by, a * ar + b * cr + d * br); }
+    ax = bx; ay = by; ar = br;
+  }
+  const L = Q[n - 1], lr = QR[n - 1], m = Math.max(1, Math.ceil(Math.hypot(L[0] - ax, L[1] - ay) / step));
+  for (let j = 1; j <= m; j++) { const t = j / m; S.push(ax + (L[0] - ax) * t, ay + (L[1] - ay) * t, ar + (lr - ar) * t); }
+  return S;
+}
+/* todas las cápsulas giran en el mismo sentido: al rellenar quedan unidas en una sola forma */
+function capsules(c, S) {
+  c.beginPath();
+  const n = S.length / 3;
+  if (n === 1) { c.moveTo(S[0] + S[2], S[1]); c.arc(S[0], S[1], S[2], 0, PI2); return; }
+  for (let i = 1; i < n; i++) {
+    const ax = S[i * 3 - 3], ay = S[i * 3 - 2], ra = S[i * 3 - 1], bx = S[i * 3], by = S[i * 3 + 1], rb = S[i * 3 + 2];
+    const dx = bx - ax, dy = by - ay, d = Math.hypot(dx, dy);
+    if (d <= Math.abs(ra - rb) + 1e-4) { const A = ra >= rb, x = A ? ax : bx, y = A ? ay : by, r = A ? ra : rb; c.moveTo(x + r, y); c.arc(x, y, r, 0, PI2); continue; }
+    const th = Math.atan2(dy, dx), ph = Math.acos((ra - rb) / d);
+    c.moveTo(ax + ra * Math.cos(th + ph), ay + ra * Math.sin(th + ph));
+    c.arc(ax, ay, ra, th + ph, th + PI2 - ph);
+    c.arc(bx, by, rb, th - ph, th + ph);
+    c.closePath();
   }
 }
-export function drawStroke(c, s, from = 1, tail = true, fast = false) {
+/* grano del lápiz: ruido fino con manchas suaves, del color del lápiz; un patrón por color */
+const GRAIN = new Map();
+function grainPattern(c, color) {
+  let p = GRAIN.get(color); if (p) return p;
+  const N = 256, cv = document.createElement('canvas'); cv.width = cv.height = N;
+  const x = cv.getContext('2d'); x.fillStyle = color; x.fillRect(0, 0, 1, 1);
+  const [r, g, b] = x.getImageData(0, 0, 1, 1).data;
+  const rnd = rng(1234567), lo = 32, L = new Float32Array(lo * lo).map(rnd), F = new Float32Array(N * N).map(rnd);
+  const at = (i, j) => L[((j + lo) % lo) * lo + ((i + lo) % lo)], sm = t => t * t * (3 - 2 * t);
+  const img = x.createImageData(N, N), D = img.data;
+  for (let y = 0; y < N; y++) for (let X = 0; X < N; X++) {
+    const u = X / N * lo, v = y / N * lo, i = Math.floor(u), j = Math.floor(v), fu = sm(u - i), fv = sm(v - j);
+    const a = at(i, j) + (at(i + 1, j) - at(i, j)) * fu, bb = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * fu;
+    const o = (y * N + X) * 4; D[o] = r; D[o + 1] = g; D[o + 2] = b;
+    D[o + 3] = Math.round(Math.max(0, Math.min(1, .1 + .72 * F[y * N + X] + .38 * (a + (bb - a) * fv))) * 255);
+  }
+  x.putImageData(img, 0, 0);
+  p = c.createPattern(cv, 'repeat'); GRAIN.set(color, p); return p;
+}
+export function drawStroke(c, s, fast = false) {
   const P = s.p; if (!P || !P.length) return;
   c.save();
+  /* muy alejado (miniaturas, vista de lejos): una línea simple basta */
+  if (fast && s.t !== 'marcador') {
+    c.strokeStyle = s.c; c.lineCap = 'round'; c.lineJoin = 'round';
+    if (s.t === 'lapiz') { c.globalAlpha = .7; c.lineWidth = s.w * .8; } else c.lineWidth = s.w * (s.t === 'pincel' ? 1.1 : .95);
+    path(c, P); c.stroke(); c.restore(); return;
+  }
+  const t = c.getTransform(), k = Math.hypot(t.a, t.b) || 1, R = radii(s);
   if (s.t === 'marcador') {
-    c.globalCompositeOperation = 'multiply'; c.globalAlpha = .45; c.strokeStyle = s.c;
-    c.lineWidth = s.w * 3.2; c.lineCap = 'butt'; c.lineJoin = 'round'; path(c, P); c.stroke(); c.restore(); return;
+    capsules(c, spine(P, R, Math.max(2 / k, R[0] * .45), Math.max(.9 / k, R[0] * .2), .12));
+    c.globalCompositeOperation = 'multiply'; c.globalAlpha = .45; c.fillStyle = s.c;
+  } else {
+    capsules(c, spine(P, R, Math.max(.12, Math.min(3, 2 / k)), Math.min(1.2, .9 / k), .25));
+    if (s.t === 'lapiz') {
+      let a = 0; for (const q of P) a += (.6 + .4 * q[2]) / Math.sqrt(tiltK(q));
+      const g = grainPattern(c, s.c), z = 1.15 / k;
+      g.setTransform(new DOMMatrix([z, 0, 0, z, 0, 0]));
+      c.globalAlpha = Math.min(1, a / P.length); c.fillStyle = g;
+    } else c.fillStyle = s.c;
   }
-  if (s.t === 'lapiz') { grain(c, s, from, fast); c.restore(); return; }
-  c.fillStyle = c.strokeStyle = s.c; c.lineCap = 'round'; c.lineJoin = 'round';
-  if (P.length === 1) { c.beginPath(); c.arc(P[0][0], P[0][1], wAt(s, 0) / 2, 0, PI2); c.fill(); c.restore(); return; }
-  if (fast) { c.lineWidth = s.w * (s.t === 'pincel' ? 1.1 : .95); path(c, P); c.stroke(); c.restore(); return; }
-  for (let i = Math.max(1, from); i < P.length; i++) {
-    const a = P[i - 1], b = P[i]; const st = i === 1 ? a : mid(P[i - 2], a), en = mid(a, b);
-    c.lineWidth = (wAt(s, i) + wAt(s, Math.max(1, i - 1))) / 2;
-    c.beginPath(); c.moveTo(st[0], st[1]); c.quadraticCurveTo(a[0], a[1], en[0], en[1]); c.stroke();
-  }
-  if (tail) { const n = P.length, m = mid(P[n - 2], P[n - 1]); c.lineWidth = wAt(s, n - 1); c.beginPath(); c.moveTo(m[0], m[1]); c.lineTo(P[n - 1][0], P[n - 1][1]); c.stroke(); }
-  c.restore();
+  c.fill(); c.restore();
 }
 export function strokePad(s) { return s.t === 'marcador' ? s.w * 1.7 : s.t === 'pincel' ? s.w * 1.2 : s.t === 'lapiz' ? s.w * 1.8 : s.w * 1.1; }
 
@@ -167,7 +226,7 @@ function drawImg(c, it) {
 }
 export function drawItem(c, it, lookup, scale = 1, fast = false) {
   switch (it.k) {
-    case 's': drawStroke(c, it, 1, true, fast); break;
+    case 's': drawStroke(c, it, fast); break;
     case 'note': drawNote(c, it); break;
     case 'img': drawImg(c, it); break;
     case 'arrow': drawArrow(c, it, lookup); break;

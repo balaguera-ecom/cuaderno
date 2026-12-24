@@ -5,14 +5,15 @@ import * as lock from './lock.js';
 import * as sync from './sync.js';
 import { loadTools } from './toolbar.js';
 import { clearThumbs } from './thumbs.js';
-import { toast, modal, closePop, $ } from './ui.js';
+import { toast, modal, closePop, $, sleep, bio } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.1.0';
-const NEWS = '1.1.0'; /* sube este número para mostrar «Novedades» una vez */
+const VERSION = '1.2.0';
+const NEWS = '1.2.0'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };
-let cur = null, seq = 0, lockAfter = 5, curtain = true, hiddenAt = 0;
+let cur = null, seq = 0, lockAfter = 0, idleLock = 5, curtain = true, hiddenAt = 0, lastAct = Date.now(), lockTok = 0;
+const isOpen = () => !!st.dek && document.body.classList.contains('open');
 
 const routes = [
   [/^$/, V.diaryView],
@@ -52,9 +53,14 @@ async function render() {
 }
 addEventListener('hashchange', render);
 
-async function loadPrefs() { lockAfter = await pref('lockAfter', 5); curtain = await pref('curtain', true); }
+async function loadPrefs() {
+  /* 1.2: al salir de la app o bloquear el iPad se bloquea enseguida; abierta sin tocarla, a los 5 minutos */
+  if (!(await pref('lock12', false))) { await setPref('lockAfter', 0); await setPref('idleLock', 5); await setPref('lock12', true); }
+  lockAfter = await pref('lockAfter', 0); idleLock = await pref('idleLock', 5); curtain = await pref('curtain', true);
+}
 
 async function opened(info = {}) {
+  lockTok++; lastAct = Date.now();
   ctx.T = await loadTools();
   await loadPrefs();
   document.body.classList.add('open');
@@ -81,47 +87,58 @@ async function opened(info = {}) {
     await modal({
       title: 'Novedades', wide: true,
       body: `<ul class="tips">
-        <li><b>En horizontal, los lápices van en la barra de arriba:</b> ves más hoja.</li>
-        <li><b>El dedo mueve la hoja</b> y con dos dedos haces zoom. Para escribir con el dedo, toca la mano de la barra.</li>
-        <li><b>Al girar el iPad no pierdes el renglón,</b> y la app recuerda el zoom que usas en vertical y en horizontal.</li>
-        <li><b>Para ver la hoja completa,</b> toca el % de arriba → Ver la hoja entera.</li></ul>`,
+        <li><b>Tinta nueva:</b> el lápiz tiene textura de grafito y los bordes salen lisos, también en lo que ya habías escrito.</li>
+        <li><b>El resaltador ya no deja huecos,</b> aunque lo pases rápido.</li>
+        <li><b>Más privado:</b> al cambiar de app o bloquear el iPad se cierra enseguida, y si lo dejas abierto sin tocarlo, a los 5 minutos. Se abre con ${bio().name} o con la contraseña. Los tiempos se cambian en Ajustes.</li>
+        <li><b>Otra hoja:</b> al final de la hoja, súbela un poco más y suelta, o toca «Agregar hoja». En los cuadernos funciona igual.</li></ul>`,
       actions: [{ label: 'Entendido', primary: true, value: true }]
     });
   }
 }
 
+/* la pantalla se bloquea al instante; la llave se borra de la memoria después de subir a GitHub
+   lo último que escribiste (como mucho 15 s). Si la vuelves a abrir antes, no se borra nada. */
 async function doLock(msg) {
-  if (!st.dek) return;
+  if (!isOpen()) return;
+  const tok = ++lockTok, raw = st.raw;
   closePop();
   document.querySelectorAll('.modal').forEach(m => m.remove());
   if (cur) { try { cur.destroy && cur.destroy(); } catch (e) { console.error(e); } cur = null; }
   seq++;
   app.replaceChildren();
+  document.body.classList.remove('open');
+  lock.lockScreen(msg);
+  /* si ya iba una subida, puede no llevar lo último: entonces se sube otra vez */
+  const upload = async () => { await sync.syncNow(); if (sync.state.pending && tok === lockTok) await sync.syncNow(); };
+  if (sync.state.on) { try { await Promise.race([upload(), sleep(15000)]); } catch (e) { console.warn(e); } }
+  if (tok !== lockTok || st.raw !== raw) return;
   sync.stop();
   await lockNow();
   clearThumbs();
-  document.body.classList.remove('open');
-  lock.lockScreen(msg);
 }
 
-/* bloqueo automático y cortina al salir de la app */
+/* bloqueo automático y cortina al salir de la app (también cuando se bloquea el iPad) */
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     hiddenAt = Date.now();
-    if (!st.dek) return;
+    if (!isOpen()) return;
     if (curtain) document.body.classList.add('curtain');
     flush().catch(() => {});
     if (lockAfter === 0) { doLock(); return; }
     if (sync.state.on) sync.syncNow();
   } else {
     document.body.classList.remove('curtain');
-    if (!st.dek) return;
+    if (!isOpen()) return;
     if (hiddenAt && Date.now() - hiddenAt >= lockAfter * 60000) { doLock(); return; }
+    lastAct = Date.now();
     if (cur && cur.today && cur.day !== M.dayKey()) render();
     sync.syncSoon(1500);
   }
 });
 addEventListener('pagehide', () => { if (st.dek) flush().catch(() => {}); });
+/* abierta en la pantalla pero sin tocarla: también se bloquea */
+for (const k of ['pointerdown', 'pointermove', 'keydown', 'wheel']) document.addEventListener(k, () => { lastAct = Date.now(); }, { capture: true, passive: true });
+setInterval(() => { if (idleLock > 0 && !document.hidden && isOpen() && Date.now() - lastAct >= idleLock * 60000) doLock(); }, 10000);
 
 /* cambios que llegan de GitHub (otro iPad o Claude desde el Mac) */
 on('index-replaced', () => { if (cur && !cur.editor) render(); });

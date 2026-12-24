@@ -2,7 +2,7 @@
 import { st, on, kv, getDoc, pref, setPref, touchIndex, claudeList, claudeDoc, uid } from './store.js';
 import * as M from './model.js';
 import { Editor } from './editor.js';
-import { I, el, esc, toast, modal, ask, confirmBox, choose, menu, md, ago, offerFile, popover } from './ui.js';
+import { I, el, esc, toast, modal, ask, confirmBox, choose, menu, md, ago, offerFile, popover, bio } from './ui.js';
 import { PAPERS, TEMPLATES } from './ink.js';
 import { lazyThumbs, exportPdf } from './thumbs.js';
 import * as sync from './sync.js';
@@ -244,6 +244,13 @@ export async function diaryView(box, m, ctx) {
   for (const id of M.diaryPages(k)) { const doc = await getDoc(id); if (doc) sheets.push({ id, doc, header: head }); }
   if (!sheets.length) { const d = M.draftPage(); drafts.add(d.id); sheets.push({ id: d.id, doc: d, header: head }); }
   const sub = ed => { const n = ed.s.sheets.length, i = ed.s.currentSheet(), x = ed.q('.dt .sub'); if (x) x.textContent = rel + (n > 1 ? ` · hoja ${i + 1} de ${n}` : ''); };
+  const addSheet = ed => {
+    const n = ed.s.sheets.length, last = ed.s.sheets[n - 1];
+    if (last && drafts.has(last.id)) { ed.s.scrollToSheet(n - 1, true); toast('La última hoja ya está en blanco'); return; }
+    const d = M.draftPage(); drafts.add(d.id);
+    ed.s.addSheet({ id: d.id, doc: d, header: head });
+    ed.s.scrollToSheet(n, true); toast('Hoja nueva para este día'); sub(ed);
+  };
   const ed = new Editor(box, {
     T: ctx.T, sheets, back: '#/inicio',
     titleHtml: `<div class="dnav"><button type="button" class="ib" data-a="prev" aria-label="Día anterior">${I.left}</button><button type="button" class="dt" data-a="cal" title="Calendario"><b><span class="lg">${esc(head)}</span><span class="st">${esc(shortDate(k))}</span></b><small class="sub">${esc(rel)}</small></button><button type="button" class="ib" data-a="next" aria-label="Día siguiente">${I.right}</button></div>`,
@@ -255,6 +262,9 @@ export async function diaryView(box, m, ctx) {
       ed.s.addSheet({ id: d.id, doc: d, header: head });
       toast('Hoja nueva para este día'); sub(ed);
     },
+    /* el botón «Agregar hoja», subir la hoja más allá del final o el menú: otra hoja al final del día */
+    addLabel: 'hoja',
+    onAddSheet: ed => addSheet(ed),
     onSheet: (i, ed) => sub(ed),
     onAction: (a, b) => {
       if (a === 'prev') ctx.go(`#/diario/${M.addDays(k, -1)}`);
@@ -266,6 +276,7 @@ export async function diaryView(box, m, ctx) {
       const id = ed.curId(), draft = drafts.has(id), doc = ed.s.sheets[ed.s.currentSheet()].doc;
       return [
         ...(ed.root.classList.contains('una') ? [{ label: 'Un día como hoy', icon: I.history, action: () => agoPop(ed.q('[data-a=more]'), k) }, '-'] : []),
+        { label: 'Agregar hoja a este día', icon: I.plus, action: () => addSheet(ed) },
         { label: 'Papel de esta hoja…', icon: I.paper, action: () => paperDialog(ed, id, doc, draft, false) },
         { label: 'Insertar foto', icon: I.photo, action: () => ed.pickPhoto() },
         { label: 'Pasar esta hoja a un cuaderno', icon: I.move, disabled: draft, action: () => moveDialog(id, ctx) },
@@ -370,6 +381,13 @@ export async function pageView(box, m, ctx) {
     titleHtml: `<button type="button" class="dt" data-a="nb"><b><i class="nbdot" style="--c:${nb.color}"></i>${esc(nb.name)}</b><small class="sub"></small></button>`,
     onSheet: (i, ed) => sub(ed),
     onNearEnd: (sh, ed) => { const d = M.addPage(nb.id, sec.id, {}); ed.s.addSheet({ id: d.id, doc: d }); toast('Página nueva'); sub(ed); },
+    addLabel: 'página',
+    onAddSheet: ed => {
+      const n = ed.s.sheets.length, last = ed.s.sheets[n - 1];
+      if (last && !last.doc.items.length) { ed.s.scrollToSheet(n - 1, true); toast('La última página ya está en blanco'); return; }
+      const d = M.addPage(nb.id, sec.id, {}); ed.s.addSheet({ id: d.id, doc: d });
+      ed.s.scrollToSheet(n, true); toast('Página nueva'); sub(ed);
+    },
     onAction: a => { if (a === 'nb') ctx.go(`#/cuaderno/${nb.id}/${sec.id}`); },
     menu: ed => {
       const pid = ed.curId(), doc = ed.s.sheets[ed.s.currentSheet()].doc;
@@ -468,15 +486,16 @@ export async function claudeView(box, m, ctx) {
 
 /* =====================  AJUSTES  ===================== */
 export async function settingsView(box, m, ctx) {
-  const lockAfter = await pref('lockAfter', 5), curtain = await pref('curtain', true), finger = ctx.T.fingerDraw;
+  const lockAfter = await pref('lockAfter', 0), idleLock = await pref('idleLock', 5), curtain = await pref('curtain', true), finger = ctx.T.fingerDraw, B = bio();
   const paper = st.index.settings.diaryPaper || 'lineas', quick = await kv.get('quick');
   const seg = (name, cur, opts) => `<div class="seg" data-set="${name}">${opts.map(([v, l]) => `<button type="button" data-v="${v}" class="${String(v) === String(cur) ? 'on' : ''}">${l}</button>`).join('')}</div>`;
   box.innerHTML = `<div class="pg setv"><header class="tbar"><a class="ib" href="#/inicio" aria-label="Inicio">${I.back}</a><h1>Ajustes</h1></header>
     <div class="col">
       <section class="card"><h2>${I.cloud} Copia en GitHub</h2><div data-gh></div></section>
       <section class="card"><h2>${I.lock} Privacidad</h2>
-        <div class="row"><span><b>Cómo abrir cada día</b><small>${quick?.type === 'prf' ? 'Face ID' : quick?.type === 'pin' ? 'Código de 6 números' : 'Solo con la contraseña'}</small></span><button type="button" class="btn sm" data-a="quick">Cambiar</button></div>
-        <div class="row"><span><b>Bloquear al salir de la app</b><small>Después de este tiempo pide Face ID, código o contraseña</small></span>${seg('lockAfter', lockAfter, [[0, 'Enseguida'], [5, '5 min'], [60, '1 hora']])}</div>
+        <div class="row"><span><b>Cómo abrir cada día</b><small>${quick?.type === 'prf' ? B.name : quick?.type === 'pin' ? 'Código de 6 números' : 'Solo con la contraseña'}</small></span><button type="button" class="btn sm" data-a="quick">Cambiar</button></div>
+        <div class="row"><span><b>Bloquear al salir</b><small>Al cambiar de app o bloquear el iPad</small></span>${seg('lockAfter', lockAfter, [[0, 'Enseguida'], [1, '1 min'], [5, '5 min'], [60, '1 hora']])}</div>
+        <div class="row"><span><b>Bloquear si no la tocas</b><small>Aunque siga abierta en la pantalla</small></span>${seg('idleLock', idleLock, [[2, '2 min'], [5, '5 min'], [15, '15 min'], [0, 'Nunca']])}</div>
         <div class="row"><span><b>Tapar al cambiar de app</b><small>Para que no se vea en la lista de apps abiertas</small></span>${seg('curtain', curtain, [[true, 'Sí'], [false, 'No']])}</div>
         <div class="row"><span><b>Contraseña</b><small>La que cifra todo</small></span><button type="button" class="btn sm" data-a="pw">Cambiar</button></div>
         <div class="row"><span><b>Código de recuperación</b><small>Crea uno nuevo si perdiste el papel</small></span><button type="button" class="btn sm" data-a="rec">Nuevo código</button></div>
@@ -524,7 +543,7 @@ export async function settingsView(box, m, ctx) {
     if (g) {
       const name = g.dataset.set, raw = b.dataset.v, v = raw === 'true' ? true : raw === 'false' ? false : isNaN(+raw) ? raw : +raw;
       g.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
-      if (name === 'lockAfter') { await setPref('lockAfter', v); ctx.prefsChanged(); }
+      if (name === 'lockAfter' || name === 'idleLock') { await setPref(name, v); ctx.prefsChanged(); }
       else if (name === 'curtain') { await setPref('curtain', v); ctx.prefsChanged(); }
       else if (name === 'finger') { ctx.T.fingerDraw = v; await setPref('fingerDraw', v); toast(v ? 'Ahora el dedo también escribe' : 'El dedo solo mueve la hoja'); }
       else if (name === 'diaryPaper') { st.index.settings.diaryPaper = v; touchIndex(); toast('Los días nuevos usarán ese papel'); }

@@ -67,12 +67,14 @@ async function storeCfg(c) {
   await kv.set('sync', { owner: c.owner, repo: c.repo, branch: c.branch, tok });
 }
 export async function init() {
-  cfg = null;
-  if (pendingCfg) { await storeCfg(pendingCfg); cfg = pendingCfg; pendingCfg = null; }
+  /* la configuración nueva se arma aparte: si una subida sigue en camino (al volver a abrir), no se queda sin ella */
+  let c = null;
+  if (pendingCfg) { await storeCfg(pendingCfg); c = pendingCfg; pendingCfg = null; }
   else {
     const s = await kv.get('sync');
-    if (s) { try { const { plain } = await C.openBytes(st.dek, 'sync-token', s.tok); cfg = { owner: s.owner, repo: s.repo, branch: s.branch, token: C.utf8.dec(plain) }; } catch (e) { console.warn(e); } }
+    if (s) { try { const { plain } = await C.openBytes(st.dek, 'sync-token', s.tok); c = { owner: s.owner, repo: s.repo, branch: s.branch, token: C.utf8.dec(plain) }; } catch (e) { console.warn(e); } }
   }
+  cfg = c;
   state.on = !!cfg; state.last = (await kv.get('syncLast')) || 0; state.error = '';
   state.pending = await countDirty();
   emit('sync', state);
@@ -266,11 +268,13 @@ export function mergeIndex(a, b) {
 
 /* ---- imágenes de cada página para Claude ---- */
 const png = async cv => { const b = await new Promise(ok => cv.toBlob(ok, 'image/png')); cv.width = cv.height = 0; return new Uint8Array(await b.arrayBuffer()); };
+/* SNAP_V sube cuando cambia cómo se dibuja la tinta: así las imágenes viejas se rehacen una vez (2 = tinta de la 1.2) */
+const SNAP_V = 2;
 export async function makeSnapshots() {
   if (!st.index) return 0;
   let n = 0;
   for (const [id, m] of Object.entries(st.index.pages)) {
-    if (m.deleted || !(m.n > 0) || (m.snap && m.snap >= (m.updated || 0))) continue;
+    if (m.deleted || !(m.n > 0) || (m.snap && m.snap >= (m.updated || 0) && (m.sv || 1) >= SNAP_V)) continue;
     const doc = await getDoc(id); if (!doc) continue;
     for (const it of doc.items) if (it.k === 'img') await loadImage(it.f);
     if (m.k === 'p') {
@@ -287,7 +291,7 @@ export async function makeSnapshots() {
       for (let i = zones.length; i < (m.zonas || 0); i++) await delFile(`s/${id}-${i + 1}.bin`);
       m.zonas = zones.length; m.zn = zones.map(z => z.name || 'Zona');
     }
-    m.snap = Date.now(); n++;
+    m.snap = Date.now(); m.sv = SNAP_V; n++;
     await new Promise(r => setTimeout(r, 0));
   }
   if (n) touchIndex();

@@ -1,8 +1,8 @@
-/* Bloqueo: crear la contraseña y el código de recuperación, elegir Face ID o un código de 6 números,
+/* Bloqueo: crear la contraseña y el código de recuperación, elegir Touch ID / Face ID o un código de 6 números,
    abrir el cuaderno y recuperarlo desde GitHub o desde una copia. */
 import * as C from './crypto.js';
 import { files, kv, putFile, P, unlock, st } from './store.js';
-import { el, esc, I, toast, modal, sleep } from './ui.js';
+import { el, esc, I, toast, modal, sleep, bio } from './ui.js';
 import * as sync from './sync.js';
 
 let root = null, onOpen = null;
@@ -29,7 +29,8 @@ export async function start(rootEl, opened) {
   if (kf) return screenUnlock();
   screenWelcome();
 }
-export async function lockScreen(msg) { await screenUnlock(msg); }
+/* la tarjeta sale en el mismo instante; lo demás (contraseña, código o Touch ID) llega enseguida */
+export async function lockScreen(msg) { show(`${LOGO}<h1>Cuaderno</h1>`); await screenUnlock(msg); }
 
 async function opened(raw, info = {}) {
   await unlock(raw);
@@ -97,13 +98,13 @@ function screenRecovery(pw) {
   });
 }
 
-/* ---------- abrir rápido: Face ID o código ---------- */
+/* ---------- abrir rápido: Touch ID / Face ID o código ---------- */
 async function screenQuick(raw, first) {
-  const prf = await C.prfCheck();
+  const prf = await C.prfCheck(), B = bio();
   show(`<h1>¿Cómo lo abres cada día?</h1>
     <p>La contraseña siempre sirve. Para el día a día, elige algo más rápido.</p>
     <div class="opts">
-      ${prf ? `<button type="button" class="opt" data-a="prf">${I.face}<span><b>Face ID</b><small>Con tu cara, como el iPad</small></span></button>` : ''}
+      ${prf ? `<button type="button" class="opt" data-a="prf">${B.icon}<span><b>${B.name}</b><small>${B.sub}, como el iPad</small></span></button>` : ''}
       <button type="button" class="opt" data-a="pin">${I.key}<span><b>Código de 6 números</b><small>Solo sirve en este iPad</small></span></button>
       <button type="button" class="opt" data-a="none">${I.lock}<span><b>Solo la contraseña</b><small>La más segura, pero más lenta</small></span></button>
     </div><p class="msg" hidden></p>`, c => {
@@ -113,20 +114,20 @@ async function screenQuick(raw, first) {
     c.querySelector('[data-a=pin]').onclick = () => newPin(raw, done, () => screenQuick(raw, first));
     const fb = c.querySelector('[data-a=prf]');
     if (fb) fb.onclick = () => {
-      /* sin esperas antes: Safari exige que Face ID salga directo del toque */
+      /* sin esperas antes: Safari exige que Touch ID / Face ID salga directo del toque */
       C.prfRegister().then(async r => {
         let secret = r.secret;
         if (!secret) secret = await secondTap(c, () => C.prfGet(r.id));
         await kv.set('quick', { type: 'prf', id: r.id, w: await C.wrapWithPrf(raw, secret) });
-        toast('Face ID listo');
+        toast(`${B.name} listo`);
         done();
-      }).catch(e => { console.warn(e); msg('Este iPad no dejó usar Face ID aquí. Elige el código de 6 números.'); fb.remove(); });
+      }).catch(e => { console.warn(e); msg(`Este iPad no dejó usar ${B.name} aquí. Elige el código de 6 números.`); fb.remove(); });
     };
   });
 }
 function secondTap(c, fn) {
   return new Promise((ok, ko) => {
-    const b = el(`<button class="btn pri big">${I.face} Confirmar con Face ID</button>`);
+    const B = bio(), b = el(`<button class="btn pri big">${B.icon} Confirmar con ${B.name}</button>`);
     c.querySelector('.opts').replaceWith(b);
     b.onclick = () => { fn().then(ok, ko); };
   });
@@ -179,8 +180,9 @@ async function screenUnlock(message) {
   unlockPassword(message);
 }
 function unlockPrf(quick, message) {
+  const B = bio();
   show(`${LOGO}<h1>Cuaderno</h1>${message ? `<p class="msg">${esc(message)}</p>` : '<p>Bloqueado</p>'}
-    <button class="btn pri big" data-a="face">${I.face} Abrir con Face ID</button>
+    <button class="btn pri big" data-a="face">${B.icon} Abrir con ${B.name}</button>
     <button class="btn link" data-a="pw">Usar la contraseña</button>`, c => {
     const b = c.querySelector('[data-a=face]');
     b.onclick = () => {
@@ -188,7 +190,7 @@ function unlockPrf(quick, message) {
         busy(c, true, 'Abriendo…');
         const raw = await C.unwrapWithPrf(quick.w, secret);
         await opened(raw);
-      }).catch(e => { console.warn(e); busy(c, false); toast('No se pudo con Face ID. Usa la contraseña'); });
+      }).catch(e => { console.warn(e); busy(c, false); toast(`No se pudo con ${B.name}. Usa la contraseña`); });
     };
     c.querySelector('[data-a=pw]').onclick = () => unlockPassword();
   });
@@ -337,9 +339,9 @@ export async function newRecovery() {
   await modal({ title: 'Tu código nuevo', body: `<p>El código anterior ya no sirve. Anota este en papel.</p><div class="code">${code.split('-').map(g => `<span>${g}</span>`).join('')}</div>`, dismiss: false, actions: [{ label: 'Ya lo anoté', primary: true, value: true }] });
 }
 export async function quickOptions() {
-  const prf = await C.prfCheck(), quick = await kv.get('quick');
+  const prf = await C.prfCheck(), quick = await kv.get('quick'), B = bio();
   const box = el(`<div class="opts">
-    ${prf ? `<button type="button" class="opt" data-a="prf">${I.face}<span><b>Face ID</b><small>${quick?.type === 'prf' ? 'Activo' : 'Con tu cara'}</small></span></button>` : ''}
+    ${prf ? `<button type="button" class="opt" data-a="prf">${B.icon}<span><b>${B.name}</b><small>${quick?.type === 'prf' ? 'Activo' : B.sub}</small></span></button>` : ''}
     <button type="button" class="opt" data-a="pin">${I.key}<span><b>Código de 6 números</b><small>${quick?.type === 'pin' ? 'Activo' : 'Solo en este iPad'}</small></span></button>
     <button type="button" class="opt" data-a="none">${I.lock}<span><b>Solo la contraseña</b><small>${!quick ? 'Activo' : 'La más segura'}</small></span></button></div>`);
   return modal({ title: 'Cómo abrir cada día', body: box, actions: [{ label: 'Cerrar', value: null }], onOpen: (b, close) => {
@@ -355,10 +357,10 @@ export async function quickOptions() {
     if (f) f.onclick = () => {
       C.prfRegister().then(async r => {
         let secret = r.secret;
-        if (!secret) secret = await new Promise((ok, ko) => { const bt = el(`<button class="btn pri big">${I.face} Confirmar con Face ID</button>`); b.querySelector('.opts').replaceWith(bt); bt.onclick = () => C.prfGet(r.id).then(ok, ko); });
+        if (!secret) secret = await new Promise((ok, ko) => { const bt = el(`<button class="btn pri big">${B.icon} Confirmar con ${B.name}</button>`); b.querySelector('.opts').replaceWith(bt); bt.onclick = () => C.prfGet(r.id).then(ok, ko); });
         await kv.set('quick', { type: 'prf', id: r.id, w: await C.wrapWithPrf(st.raw, secret) });
-        close(); toast('Face ID listo');
-      }).catch(e => { console.warn(e); toast('Este iPad no dejó usar Face ID aquí'); });
+        close(); toast(`${B.name} listo`);
+      }).catch(e => { console.warn(e); toast(`Este iPad no dejó usar ${B.name} aquí`); });
     };
   } });
 }
