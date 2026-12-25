@@ -6,9 +6,13 @@ import { touchDoc, uid, on as onStore, addImage } from './store.js';
 import { I } from './ui.js';
 
 const TILE = 512, GAP = 48, MAXT = 96, PALM = 90;
+/* Safari da el ancho de cada toque (dos veces su radio). Desde 90 px se toma como la palma, pero el dedo
+   gordo apoyado también mide eso (83–125 px). Un toque grande de menos de THUMB que cae casi a la vez que
+   otro dedo (PAIR_MS) cuenta como dedo en cuanto los dos se abren o se cierran como pellizco. */
+const THUMB = 140, PAIR_MS = 500, PINCH_SLOP = 24;
 /* subir la hoja más allá del final: cuánto se estira la vista y desde dónde, al soltar, se agrega una hoja */
 const PULL_MAX = 130, PULL_ARM = 70;
-export const diag = { pen: 0, cancel: 0, palm: 0, gest: 0, hover: false, pr: 0, co: false, np: false, tw: null, pinch: 0, rate: 0 };
+export const diag = { pen: 0, cancel: 0, palm: 0, gest: 0, hover: false, pr: 0, co: false, np: false, tw: null, pinch: 0, rate: 0, thumb: 0 };
 
 const cen = p => { let x = 0, y = 0; for (const q of p) { x += q.x; y += q.y; } return { x: x / p.length, y: y / p.length }; };
 const spread = p => p.length > 1 ? Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) : 0;
@@ -493,8 +497,39 @@ export class Surface {
   }
   local(e) { const r = this.R || (this.R = this.host.getBoundingClientRect()); return [e.clientX - r.left, e.clientY - r.top]; }
   _evs(e) { if (typeof e.getCoalescedEvents === 'function') { const l = e.getCoalescedEvents(); if (l && l.length) { diag.co = true; return l; } } return [e]; }
-  _isPalm(e) { const w = Math.max(e.width || 0, e.height || 0); diag.tw = Math.round(w); return this.penDown || performance.now() - this.penUpAt < 500 || w >= PALM; }
+  _penNear() { return this.penDown || performance.now() - this.penUpAt < 500; }
+  _isPalm(e) { const w = Math.max(e.width || 0, e.height || 0); diag.tw = Math.round(w); return this._penNear() || w >= PALM; }
   _good() { return [...this.touches.values()].filter(t => !t.palm); }
+  /* un toque grande y un dedo que caen casi a la vez, en cualquier orden, quedan como pareja con su
+     separación de partida. Solo si no hay otro dedo ni el Pencil cerca. */
+  _pair(id, t) {
+    if (this._penNear() || this._good().length !== 1) return;
+    for (const [oid, o] of this.touches) {
+      if (oid === id || Math.abs(t.t0 - o.t0) > PAIR_MS) continue;
+      const [b, fid] = t.big && !o.palm ? [t, oid] : o.big && o.palm && !t.palm ? [o, id] : [null];
+      if (!b || b.mate != null) continue;
+      const f = this.touches.get(fid);
+      b.mate = fid; b.d0 = Math.hypot(b.x - f.x, b.y - f.y);
+      return;
+    }
+  }
+  /* si la pareja se abre o se cierra como un pellizco, el toque grande era el dedo gordo: desde ahí
+     cuenta como dedo. La palma que se acomoda no se mueve tanto respecto al otro dedo. */
+  _thumb() {
+    if (this._penNear()) return;
+    for (const b of this.touches.values()) {
+      if (!b.big || !b.palm || b.mate == null) continue;
+      const f = this.touches.get(b.mate);
+      if (!f || f.palm || this._good().length !== 1) { b.mate = null; continue; }
+      const dd = Math.abs(Math.hypot(b.x - f.x, b.y - f.y) - b.d0);
+      if (dd < Math.max(PINCH_SLOP, b.d0 * .1)) continue;
+      b.palm = false; b.mate = null; diag.thumb++;
+      if (this.act && this.act.touch) this._abort();
+      this._cancelLong(); this._gStart();
+      this.gesture.thumb = true; this.gesture.moved += dd;   /* ya se movió: no cuenta como toque para deshacer */
+      return;
+    }
+  }
 
   _down(e) {
     this.R = null; this._stopInertia();
@@ -511,9 +546,11 @@ export class Surface {
       this._start(e); return;
     }
     if (e.pointerType === 'touch') {
-      const palm = this._isPalm(e);
-      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, palm });
+      const palm = this._isPalm(e), w = Math.max(e.width || 0, e.height || 0);
+      const t = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, palm, t0: performance.now(), big: palm && !this._penNear() && w < THUMB, mate: null };
+      this.touches.set(e.pointerId, t);
       try { this.host.setPointerCapture(e.pointerId); } catch (x) {}
+      this._pair(e.pointerId, t);
       if (palm) { diag.palm++; return; }
       if (this.gesture) this.gesture.add = performance.now();
       const g = this._good();
@@ -559,6 +596,7 @@ export class Surface {
       const t = this.touches.get(e.pointerId);
       if (t) {
         t.x = e.clientX; t.y = e.clientY;
+        this._thumb();
         if (t.palm) return;
         if (this.long && this.long.pid === e.pointerId && Math.hypot(t.x - t.x0, t.y - t.y0) > 9) this._cancelLong();
         if (this.gesture) { this._gMove(); return; }
@@ -667,11 +705,13 @@ export class Surface {
     g.hist.push([performance.now(), g.px, g.py]); if (g.hist.length > 6) g.hist.shift();
     g.c = c; g.d = d;
   }
+  /* cae el Pencil durante un gesto de los dedos: si el gesto era reciente, era la mano apoyándose y la
+     vista vuelve a como estaba (con un dedo o con un toque grande, hasta 1,2 s) */
   _dropGesture() {
     const g = this.gesture; if (!g) return;
     const dt = performance.now() - g.t;
     this.over = 0; this._pullUI();
-    if (dt < 450 || (g.n === 1 && dt < 1200)) { Object.assign(this.v, g.v0); this.clamp(); this._viewChanged(); }
+    if (dt < 450 || ((g.n === 1 || g.thumb) && dt < 1200)) { Object.assign(this.v, g.v0); this.clamp(); this._viewChanged(); }
     this.gesture = null;
   }
   /* mover en vertical. Pasado el final de la última hoja la vista se estira con resistencia;
