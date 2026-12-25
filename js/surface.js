@@ -1,6 +1,6 @@
 /* La hoja: dibuja con el Pencil, ignora la palma, hace zoom y mueve con los dedos.
    Lo ya escrito se guarda en baldosas de 512 px: moverse o hacer zoom solo recoloca imágenes. */
-import { PENS, DESK, PAPER_BG, NOTE_COLORS, COLORS, drawPaper, drawItem, drawStroke, ordered, itemBox, boxHit, unionBox, strokeBox, strokePad, arrowEnds, contentBox, PI2 } from './ink.js';
+import { PENS, DESK, PAPER_BG, NOTE_COLORS, COLORS, drawPaper, drawItem, drawStroke, ordered, itemBox, boxHit, unionBox, strokeBox, strokePad, arrowEnds, contentBox, PI2, liveInk, keepInk, prec } from './ink.js';
 import { recognize, lineP } from './shapes.js';
 import { touchDoc, uid, on as onStore, addImage } from './store.js';
 import { I } from './ui.js';
@@ -37,6 +37,67 @@ function inPoly(x, y, P) {
   return ins;
 }
 const isObj = it => it.k === 'note' || it.k === 'img' || it.k === 'frame';
+
+/* ¿En qué rejilla llega la posición del Pencil? 1 = píxeles enteros, 0,5 = medios píxeles (iPadOS 26.2
+   en adelante), 0 = con decimales, null = aún no se sabe. Se mira en px de la pantalla, así sirve con
+   cualquier zoom. Cada trazo guarda la suya (g) y la de todos los trazos sirve para empezar el siguiente. */
+const GRID = { e: 0, m: 0, d: 0, g: null };
+const rejilla = o => { const t = o.e + o.m + o.d; if (t < 24) return null; if (o.d > t * .1) return 0; return o.m > t * .15 ? .5 : 1; };
+function countGrid(o, x, y) {
+  for (const v of [x, y]) { const f = v - Math.floor(v); if (f < 1e-4 || f > 1 - 1e-4) o.e++; else if (Math.abs(f - .5) < 1e-4) o.m++; else o.d++; }
+}
+/* cuadros por segundo de la pantalla (59 en el iPad de Andrés): la predicción se adelanta 1,2 cuadros */
+let HZ = 60;
+(function medirHz() {
+  if (typeof requestAnimationFrame !== 'function') return;
+  const T = []; let last = 0;
+  const f = t => {
+    if (last) T.push(t - last);
+    last = t;
+    if (T.length < 90) requestAnimationFrame(f);
+    else { T.sort((a, b) => a - b); const m = T[T.length >> 1]; if (m > 0) HZ = Math.max(30, Math.min(240, Math.round(1000 / m))); }
+  };
+  requestAnimationFrame(f);
+})();
+/* Lo que viene, siguiendo la curva: con las muestras de los últimos 33 ms se calcula la velocidad y
+   cuánto va girando la punta, y se sigue ese arco 1,2 cuadros (20 ms a 60 Hz: la pantalla tarda más
+   que eso en mostrar la tinta). Si la punta va frenando (antes de una esquina), se frena igual. Es la
+   predicción de la prueba de tinta v3: deja la tinta más cerca de la punta que la recta de antes y se
+   sale la mitad hacia los lados en las vueltas. R: [x, y, hora en ms]; k: px por unidad de la hoja. */
+function ahead(R, L, k) {
+  const n = R.length; if (n < 4) return [];
+  const tn = R[n - 1][2];
+  let i0 = n - 1; while (i0 > 0 && tn - R[i0 - 1][2] <= 33) i0--;
+  if (n - i0 < 4) i0 = n - 4;
+  if (tn - R[i0][2] < 6) return [];   /* muestras sin hora distinta: no se puede medir la velocidad */
+  /* mínimos cuadrados: x(u) = a + b·u + c·u², con u en ms antes de la última muestra */
+  const S = [0, 0, 0, 0, 0], X = [0, 0, 0], Y = [0, 0, 0];
+  for (let i = i0; i < n; i++) {
+    const u = R[i][2] - tn; let w = 1;
+    for (let j = 0; j < 5; j++) { S[j] += w; if (j < 3) { X[j] += w * R[i][0]; Y[j] += w * R[i][1]; } w *= u; }
+  }
+  const M = [[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]], cx = solve3(M, X), cy = solve3(M, Y);
+  if (!cx || !cy) return [];
+  const vx = cx[1], vy = cy[1], ax = 2 * cx[2], ay = 2 * cy[2], v = Math.hypot(vx, vy);   /* por ms */
+  if (!(v * k * 1000 >= 20)) return [];   /* casi quieta: no hace falta adelantarse */
+  const w = Math.max(-.04, Math.min(.04, (vx * ay - vy * ax) / (v * v))), th = Math.atan2(vy, vx);   /* giro: rad por ms */
+  const at = Math.min(0, (vx * ax + vy * ay) / v);
+  const T = Math.max(8, Math.min(22, 1.2 * 1000 / HZ)), out = [];
+  for (const f of [.34, .67, 1]) {
+    const u = T * f, sd = at < 0 && u > -v / at ? -v * v / (2 * at) : v * u + .5 * at * u * u;   /* camino recorrido */
+    const ue = sd / v, recto = Math.abs(w) < 1e-7;
+    const dx = recto ? sd * Math.cos(th) : v / w * (Math.sin(th + w * ue) - Math.sin(th));
+    const dy = recto ? sd * Math.sin(th) : v / w * (Math.cos(th) - Math.cos(th + w * ue));
+    out.push([L[0] + dx, L[1] + dy, L[2], L[3]]);
+  }
+  return out;
+}
+function solve3(M, b) {   /* sistema de 3 × 3 (regla de Cramer) */
+  const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const d = det(M); if (!d || !isFinite(d)) return null;
+  const x = [0, 1, 2].map(c => det(M.map((r, i) => r.map((q, j) => j === c ? b[i] : q))) / d);
+  return x.every(isFinite) ? x : null;
+}
 
 export class Surface {
   constructor(host, o) {
@@ -699,26 +760,45 @@ export class Surface {
     /* el Pencil no se suaviza: la tinta cae justo donde está la punta */
     if (prev && e.pointerType !== 'pen') { x = prev[0] + (x - prev[0]) * .6; y = prev[1] + (y - prev[1]) * .6; }
     this.lastT = e.timeStamp;
-    return [Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(p * 100) / 100, Math.round(alt * 100) / 100];
+    const m = prec(this.v.s);
+    return [Math.round(x * m) / m, Math.round(y * m) / m, Math.round(p * 100) / 100, Math.round(alt * 100) / 100];
   }
   _beginStroke(e, sh, lx, ly) {
-    const T = this.tools, cfg = T.cfg[T.tool];
+    const T = this.tools, cfg = T.cfg[T.tool], pen = e.pointerType === 'pen';
     this.recent = []; this.evr.t = 0;
-    const s = { k: 's', id: uid(), t: T.tool, c: cfg.c, w: cfg.w, p: [], seed: (Math.random() * 1e9) | 0 };
+    /* z: px de la pantalla por unidad de la hoja con que se escribe (con zoom la tinta sigue a la mano
+       igual de cerca); g: en qué rejilla llega la posición (solo el Pencil: lo del dedo se suaviza) */
+    const s = { k: 's', id: uid(), t: T.tool, c: cfg.c, w: cfg.w, p: [], seed: (Math.random() * 1e9) | 0, z: Math.round(this.v.s * 1000) / 1000 };
+    if (!pen) s.g = 0; else if (GRID.g != null) s.g = GRID.g;
     if (this.mode === 'board') { const n = this._noteAt(sh, lx, ly); if (n) s.on = n.id; }
-    this.act = { type: 'stroke', pid: e.pointerId, touch: e.pointerType === 'touch', sh, s, pred: null, straight: null };
+    this.act = { type: 'stroke', pid: e.pointerId, touch: e.pointerType === 'touch', pen, sh, s, pred: null, straight: null, rec: liveInk(s), tu: -Infinity, ux: NaN, uy: NaN, g: null, gc: { e: 0, m: 0, d: 0 } };
     this.lastT = e.timeStamp;
-    s.p.push(this._pt(e, sh, null));
+    this._addPt(e);
     this.holdAt = this.local(e); this._arm();
     this._clear(this.live); this._paint();
+  }
+  /* una muestra: se guarda, se cuenta para saber la rejilla y alimenta las curvas en vivo */
+  _addPt(ev) {
+    const a = this.act, s = a.s;
+    /* una muestra que ya había llegado (error 316105 de WebKit: vuelve con su misma hora) no se usa
+       otra vez; si dos muestras distintas caen en el mismo milisegundo, las dos valen */
+    if (ev.timeStamp < a.tu || (ev.timeStamp === a.tu && ev.clientX === a.ux && ev.clientY === a.uy)) return;
+    a.tu = ev.timeStamp; a.ux = ev.clientX; a.uy = ev.clientY;
+    if (ev.pointerType === 'pen') { diag.pr = ev.pressure; countGrid(GRID, ev.clientX, ev.clientY); countGrid(a.gc, ev.clientX, ev.clientY); }
+    const p = this._pt(ev, a.sh, s.p.length ? s.p[s.p.length - 1] : null);
+    this.recent.push([p[0], p[1], ev.timeStamp]);
+    while (this.recent.length > 5 && (ev.timeStamp - this.recent[0][2] > 45 || this.recent.length > 64)) this.recent.shift();
+    if (a.straight === 'line') s.p = lineP(s.p[0], p, a.avg);
+    else if (!a.straight) { s.p.push(p); if (a.rec) a.rec.add(p[0], p[1], p[2]); }
   }
   /* el trazo en vivo se redibuja entero (con el pedacito predicho al final) en una sola figura:
      así se ve igual que cuando queda guardado, sin uniones ni partes más oscuras */
   _paint() {
     const a = this.act; if (!a || a.type !== 'stroke') return;
-    const s = a.s, c = this.live, q = !a.straight && a.pred;
+    const s = a.s, c = this.live, q = !a.straight && a.pred && a.pred.length ? a.pred : null;
     this._clear(c); c.save(); this._setT(c, a.sh); this._clip(c, a.sh);
-    drawStroke(c, q && q.length ? { t: s.t, c: s.c, w: s.w, p: s.p.concat(q) } : s);
+    if (a.rec) drawStroke(c, s, false, { rec: a.rec, pred: q });
+    else drawStroke(c, q ? { t: s.t, c: s.c, w: s.w, p: s.p.concat(q), z: s.z, g: s.g } : s);
     c.restore();
   }
   _moveStroke(e) {
@@ -728,12 +808,11 @@ export class Surface {
       if (this.evr.t) this.evr.dt = this.evr.dt * .85 + Math.max(4, Math.min(50, t - this.evr.t)) * .15;
       this.evr.t = t; diag.rate = Math.round(1000 / this.evr.dt);
     }
-    for (const ev of this._evs(e)) {
-      const p = this._pt(ev, a.sh, s.p[s.p.length - 1]);
-      if (ev.pointerType === 'pen') diag.pr = ev.pressure;
-      this.recent.push([p[0], p[1], ev.timeStamp]); if (this.recent.length > 5) this.recent.shift();
-      if (a.straight === 'line') s.p = lineP(s.p[0], p, a.avg);
-      else if (!a.straight) s.p.push(p);
+    for (const ev of this._evs(e)) this._addPt(ev);
+    /* en cuanto se sabe en qué rejilla llega la posición, la curva la tiene en cuenta */
+    if (a.pen && a.g == null) {
+      const g = rejilla(a.gc);
+      if (g != null) { a.g = g; if (!a.straight) s.g = g; if (g && a.rec) a.rec.setQ(g / s.z); }
     }
     const L = this.local(e);
     if (!a.straight && Math.hypot(L[0] - this.holdAt[0], L[1] - this.holdAt[1]) > 4) { this.holdAt = L; this._arm(); }
@@ -744,25 +823,28 @@ export class Surface {
     const a = this.act; if (!a || a.type !== 'stroke') return;
     a.pred = null;
     if (a.straight || a.s.p.length < 2) return;
-    const P = a.s.p, L = P[P.length - 1], sc = this.v.s, Q = [];
-    const pe = e && typeof e.getPredictedEvents === 'function' ? e.getPredictedEvents() : null;
-    if (pe && pe.length) {
+    const P = a.s.p, L = P[P.length - 1], sc = this.v.s;
+    const pe = e && typeof e.getPredictedEvents === 'function' ? e.getPredictedEvents() : null, saf = !!(pe && pe.length);
+    let Q = [];
+    if (saf) {
       diag.np = true;
       for (const q of pe) { const [sx, sy] = this.local(q); const w = this.toWorld(sx, sy); Q.push([w[0] - a.sh.x, w[1] - a.sh.y, q.pressure > 0 ? q.pressure : L[2], L[3]]); }
-    } else if (this.recent.length >= 2) {
-      const r0 = this.recent[0], r1 = this.recent[this.recent.length - 1], dt = r1[2] - r0[2];
-      if (dt <= 0) return;
-      const hz = Math.max(8, Math.min(30, this.evr.dt * 1.25)), vx = (r1[0] - r0[0]) / dt, vy = (r1[1] - r0[1]) / dt;
-      for (const f of [.34, .67, 1]) Q.push([L[0] + vx * hz * f, L[1] + vy * hz * f, L[2], L[3]]);
-    }
+    } else Q = ahead(this.recent, L, sc);
     if (!Q.length) return;
-    const cap = (pe && pe.length ? 44 : 30) / sc; let acc = 0, pv = L; const out = [];
+    const cap = (saf ? 44 : 30) / sc; let acc = 0, pv = L; const out = [];
     for (const q of Q) {
       const d = Math.hypot(q[0] - pv[0], q[1] - pv[1]);
       if (acc + d > cap) { const k = (cap - acc) / (d || 1); if (k > 0) out.push([pv[0] + (q[0] - pv[0]) * k, pv[1] + (q[1] - pv[1]) * k, q[2], q[3]]); break; }
       acc += d; out.push(q); pv = q;
     }
-    a.pred = out;
+    /* si lo que predice Safari tuerce más de 40° respecto de hacia dónde iba la punta, se descarta: así
+       no salen ganchos que luego desaparecen. La predicción propia ya sigue la curva */
+    if (saf && out.length && P.length >= 4) {
+      const B0 = P[P.length - 4], dx = L[0] - B0[0], dy = L[1] - B0[1], E = out[out.length - 1], ex = E[0] - L[0], ey = E[1] - L[1];
+      const l1 = Math.hypot(dx, dy), l2 = Math.hypot(ex, ey);
+      if (l1 * sc > 1.5 && l2 * sc > 1 && dx * ex + dy * ey < Math.cos(40 * Math.PI / 180) * l1 * l2) return;
+    }
+    a.pred = out.length ? out : null;
   }
   _hover(e) {
     diag.hover = true; this._clear(this.pred);
@@ -778,7 +860,7 @@ export class Surface {
     const a = this.act; if (!a || a.type !== 'stroke' || a.straight) return;
     const r = recognize(a.s.p, this.v.s); if (!r) return;
     a.s.p = r.p; a.straight = r.line ? 'line' : 'shape';
-    a.avg = r.p[0][2]; a.pred = null;
+    a.avg = r.p[0][2]; a.pred = null; a.rec = null; a.s.g = 0;
     this.o.toast && this.o.toast(r.name);
     this._clear(this.pred); this._paint();
   }
@@ -786,6 +868,8 @@ export class Surface {
     clearTimeout(this.holdT); this._clear(this.pred);
     const a = this.act; this.act = null;
     const s = a.s, sh = a.sh;
+    if (a.rec) keepInk(s, a.rec);
+    if (a.pen) GRID.g = rejilla(GRID);
     const before = sh.doc.items.slice();
     sh.doc.items.push(s);
     { const b = strokeBox(s); this.lastInk = [sh.x + (b[0] + b[2]) / 2, sh.y + b[3]]; }
@@ -852,7 +936,8 @@ export class Surface {
     }
     if (run.length) runs.push(run);
     if (!any) return null;
-    return runs.filter(r => r.length > 1).map((r, k) => ({ ...s, id: uid(), seed: s.seed + k + 1, p: r.map(q => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10, q[2], q[3]]) }));
+    const m = prec(s.z || 1);
+    return runs.filter(r => r.length > 1).map((r, k) => ({ ...s, id: uid(), seed: s.seed + k + 1, p: r.map(q => [Math.round(q[0] * m) / m, Math.round(q[1] * m) / m, q[2], q[3]]) }));
   }
   _ring(sh, x, y, r) {
     const c = this.live; this._clear(c); this._setT(c, sh);
@@ -946,7 +1031,14 @@ export class Surface {
       const sh = s.sh, xf = it => this._xf(it, a), tl = new Map(sh.lookup);
       for (const id of a.ids) { const o = sh.lookup.get(id); if (o) tl.set(id, xf(o)); }
       c.save(); this._setT(c, sh);
-      for (const it of ordered(a.items)) drawItem(c, it.k === 'arrow' && (a.ids.has(it.a.o) || a.ids.has(it.b.o)) && !a.ids.has(it.id) ? it : xf(it), tl, this.v.s, a.items.length > 400);
+      const fast = a.items.length > 400, b = a.box;
+      for (const it of ordered(a.items)) {
+        if (it.k === 's') {   /* los trazos, tal cual pero corridos o agrandados: así no se rehacen sus curvas en cada cuadro */
+          c.save();
+          if (a.kind === 'move') c.translate(a.dx, a.dy); else { c.translate(b[0], b[1]); c.scale(a.k, a.k); c.translate(-b[0], -b[1]); }
+          drawItem(c, it, tl, this.v.s, fast); c.restore();
+        } else drawItem(c, it.k === 'arrow' && (a.ids.has(it.a.o) || a.ids.has(it.b.o)) && !a.ids.has(it.id) ? it : xf(it), tl, this.v.s, fast);
+      }
       c.restore();
     }
     const D = this.DPR, b = this._selScreen();
@@ -1014,7 +1106,12 @@ export class Surface {
     const T = mv ? (x, y) => [x + a.dx, y + a.dy] : (x, y) => [b[0] + (x - b[0]) * a.k, b[1] + (y - b[1]) * a.k];
     const r1 = v => Math.round(v * 10) / 10;
     switch (it.k) {
-      case 's': return { ...it, p: it.p.map(q => { const [x, y] = T(q[0], q[1]); return [r1(x), r1(y), q[2], q[3]]; }), w: mv ? it.w : Math.round(it.w * a.k * 100) / 100 };
+      case 's': {
+        const z = mv ? it.z : Math.round((it.z > 0 ? it.z : 1) / a.k * 1000) / 1000, m = prec(z || 1), r = v => Math.round(v * m) / m;
+        const n = { ...it, p: it.p.map(q => { const [x, y] = T(q[0], q[1]); return [r(x), r(y), q[2], q[3]]; }), w: mv ? it.w : Math.round(it.w * a.k * 100) / 100 };
+        if (z > 0) n.z = z;
+        return n;
+      }
       case 'arrow': { const n = { ...it, a: { ...it.a }, b: { ...it.b } }; if (a.ids.has(it.id)) { [n.a.x, n.a.y] = T(n.a.x, n.a.y); [n.b.x, n.b.y] = T(n.b.x, n.b.y); if (!mv) n.w = it.w * a.k; } return n; }
       default: { const [x, y] = T(it.x, it.y); return { ...it, x: r1(x), y: r1(y), w: mv ? it.w : r1(it.w * a.k), h: mv ? it.h : r1(it.h * a.k) }; }
     }
@@ -1047,7 +1144,7 @@ export class Surface {
     for (const it of src) map.set(it.id, uid());
     const copies = src.map(it => {
       const c = JSON.parse(JSON.stringify(it)); c.id = map.get(it.id);
-      if (c.k === 's') { c.p = c.p.map(q => [q[0] + off, q[1] + off, q[2], q[3]]); if (c.on) c.on = map.get(c.on) || c.on; }
+      if (c.k === 's') { const m = prec(c.z || 1); c.p = c.p.map(q => [Math.round((q[0] + off) * m) / m, Math.round((q[1] + off) * m) / m, q[2], q[3]]); if (c.on) c.on = map.get(c.on) || c.on; }
       else if (c.k === 'arrow') { for (const e of [c.a, c.b]) { if (e.o && map.has(e.o)) e.o = map.get(e.o); else if (e.o) { /* sigue pegada al original */ } e.x += off; e.y += off; } }
       else { c.x += off; c.y += off; }
       return c;

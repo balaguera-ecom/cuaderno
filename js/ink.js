@@ -1,5 +1,6 @@
 /* Dibujo: trazos con textura, papel, plantillas, notas adhesivas, fotos, flechas y zonas. */
 import { getImage } from './store.js';
+import { Recorrido, contorno, escalon, muestras, smoothP } from './curvas.js';
 
 export const PI2 = Math.PI * 2;
 export const PENS = ['pluma', 'boli', 'lapiz', 'marcador', 'pincel'];
@@ -28,9 +29,11 @@ export function rng(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = 
 const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
 
 /* ---- trazos ----
-   Cada trazo es UNA sola figura: círculos a lo largo del recorrido, unidos por sus tangentes
-   (cápsulas), que se rellena de una vez. Así el borde queda liso a cualquier zoom, sin costuras,
-   sin huecos en las curvas cerradas y sin partes más oscuras donde el trazo se cruza consigo mismo. */
+   Cada trazo es UNA sola figura que se rellena de una vez: la silueta de los círculos a lo largo del
+   recorrido («contorno», en curvas.js). Así el borde queda liso a cualquier zoom, sin costuras, sin
+   huecos en las curvas cerradas y sin partes más oscuras donde el trazo se cruza consigo mismo.
+   La pluma y el bolígrafo siguen además curvas ajustadas (desde la 1.3, ver curvas.js); el lápiz,
+   el marcador y el pincel, el recorrido de siempre. */
 export function wAt(s, i, P = s.p, a = null) {
   const p = P[i], q = P[i - 1] || p, pr = p[2];
   switch (s.t) {
@@ -51,15 +54,16 @@ function path(c, P) {
    «pixelada»). Si los puntos de un trazo vienen en esa cuadrícula, se suaviza el recorrido unos
    dos píxeles; los trazos que llegan con decimales se dibujan igual que siempre. Las puntas no se mueven. */
 const CLEAN = new WeakMap();   /* cada trazo se limpia una vez; el que se está escribiendo, en cada cuadro */
-function cleanPts(P) {
+function cleanPts(P, s) {
   const n0 = P.length; if (n0 < 4) return P;
   const c = CLEAN.get(P);
-  if (c && c.n === n0 && c.last === P[n0 - 1]) return c.Q;
-  const Q = clean(P);
-  CLEAN.set(P, { n: n0, last: P[n0 - 1], Q });
+  if (c && c.n === n0 && c.last === P[n0 - 1] && c.g === s.g) return c.Q;
+  /* desde la 1.3 cada trazo guarda en qué rejilla llegó la posición (g, en px de la pantalla) */
+  const Q = clean(P, s.g != null ? s.g / zOf(s) : null);
+  CLEAN.set(P, { n: n0, last: P[n0 - 1], g: s.g, Q });
   return Q;
 }
-function clean(P) {
+function clean(P, q0) {
   /* sin los puntos repetidos (el Pencil quieto en el mismo píxel) */
   const n0 = P.length, A = [P[0]];
   for (let i = 1; i < n0; i++) {
@@ -67,6 +71,8 @@ function clean(P) {
     if (p[0] !== l[0] || p[1] !== l[1]) A.push(p);
     else if (p[2] > l[2]) A[A.length - 1] = [l[0], l[1], p[2], p[3]];
   }
+  if (q0 != null) return q0 > 0 && A.length >= 4 ? smoothArc(A, Math.min(4, q0 * 3)) : P;
+  /* trazos de antes: se busca la rejilla en los puntos */
   /* los saltos de un punto al siguiente, en x y en y (los ejes que no se movieron no cuentan) */
   const n = A.length, D = new Float64Array(2 * n); let nd = 0;
   for (let i = 1; i < n; i++) {
@@ -187,22 +193,106 @@ function grainPattern(c, color) {
   x.putImageData(img, 0, 0);
   p = c.createPattern(cv, 'repeat'); GRAIN.set(color, p); return p;
 }
-export function drawStroke(c, s, fast = false) {
+/* ---- pluma y bolígrafo: curvas ajustadas (tinta de la 1.3) ----
+   z: px de la pantalla por unidad de la hoja con que se escribió el trazo (se guarda en cada trazo
+   desde la 1.3; en los de antes no está y se toma 1). La curva puede alejarse 0,6 px de la pantalla
+   de los puntos del Pencil, por el suavizado «poco» que eligió Andrés en la prueba (0,7), y mide la
+   dirección en 3 px: con zoom, sigue a la mano igual de cerca. */
+const SUAVE = .7;
+const zOf = s => s.z > 0 ? s.z : 1;
+const opts = s => { const z = zOf(s); return { tol: .6 / z * SUAVE, gk: .825 * SUAVE, wc: 3 / z, z, auto: false }; };
+/* cuántos decimales guarda un punto: con mucho zoom, 0,1 de hoja ya es más que medio píxel */
+export const prec = z => z > 2 ? 100 : 10;
+/* cada trazo se ajusta una vez y se guardan sus curvas (por su lista de puntos: si cambia, se rehace) */
+const FIT = new WeakMap();
+function fitted(s) {
+  const P = s.p, n = P.length, c = FIT.get(P);
+  if (c && c.n === n && c.last === P[n - 1] && c.g === s.g && c.z === s.z) return c.C;
+  const o = opts(s);
+  let q = 0;
+  if (s.g != null) q = s.g / o.z;
+  else {   /* trazos de antes de la 1.3: se busca la rejilla en los puntos */
+    const X = [], Y = [];
+    for (const p of P) { const l = X.length - 1; if (l >= 0 && p[0] === X[l] && p[1] === Y[l]) continue; X.push(p[0]); Y.push(p[1]); }
+    if (X.length >= 16) q = escalon(X, Y, X.length, o.z);
+  }
+  const R = new Recorrido({ ...o, q });
+  for (const p of P) R.add(p[0], p[1], p[2]);
+  const C = R.curvas(null);
+  FIT.set(P, { n, last: P[n - 1], g: s.g, z: s.z, C });
+  return C;
+}
+/* el trazo que se está escribiendo arma sus curvas a medida que llegan los puntos */
+export function liveInk(s) {
+  if (s.t !== 'pluma' && s.t !== 'boli') return null;
+  const o = opts(s);
+  return new Recorrido({ ...o, q: s.g > 0 ? s.g / o.z : 0 });
+}
+/* al levantar el Pencil, el trazo se queda con las curvas que se armaron en vivo: así no cambia ni
+   un poquito en el momento de soltar */
+export function keepInk(s, R) { const P = s.p, n = P.length; if (n) FIT.set(P, { n, last: P[n - 1], g: s.g, z: s.z, C: R.curvas(null) }); }
+/* ¿Safari endurece el borde donde se enciman figuras? Se pinta un trazo de prueba como cápsulas (la
+   tinta de antes) y como una sola silueta, y se cuentan los píxeles del borde que quedan suavizados.
+   Si con cápsulas hay muchos menos (en el iPad de Andrés, 44 %), la tinta de antes se veía más dura y
+   algo más gruesa: la nueva se engruesa ¼ de píxel para pesar igual a la vista. */
+let EX = null;
+function edgeEx() {
+  if (EX !== null) return EX;
+  EX = 0;
+  try {
+    const w = 240, h = 120, cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const c = cv.getContext('2d'), S = [];
+    for (let x = 10; x <= 230; x++) S.push(x, 60 + 25 * Math.sin(x / 30), 3);
+    const medir = f => {
+      c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, w, h); c.fillStyle = '#000'; c.beginPath(); f(c, S); c.fill();
+      const d = c.getImageData(0, 0, w, h).data; let e = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] > 5 && d[i] < 250) e++;
+      return e;
+    };
+    const caps = medir(capsules), sil = medir(contorno);
+    EX = sil > 0 && caps < sil * .75 ? .25 : 0;
+  } catch (e) { EX = 0; }
+  return EX;
+}
+function anchoB(s, p, tx, ty) {
+  if (s.t === 'pluma') { const nib = .4 + .6 * Math.abs(Math.sin(Math.atan2(ty, tx) - Math.PI / 4)); return s.w * (.45 + .9 * p) * nib + .5; }
+  return s.w * (.72 + .4 * p);
+}
+/* el mismo grosor de siempre (la plumilla según la dirección, el bolígrafo según la presión), sobre las curvas */
+function drawB(c, s, k, live) {
+  const R = live ? live.rec.curvas(live.pred) : fitted(s), ex = edgeEx() / k;
+  c.fillStyle = s.c;
+  if (!R.segs.length) {   /* un punto */
+    c.beginPath(); c.arc(R.x, R.y, anchoB(s, R.p ?? .5, 1, 0) / 2 + ex, 0, PI2); c.fill(); return;
+  }
+  const M = muestras(R, k), n = M.X.length, S = new Float64Array(n * 3), W = new Float64Array(n);
+  for (let i = 0; i < n; i++) W[i] = anchoB(s, M.P[i], M.TX[i], M.TY[i]) / 2;
+  /* el grosor cambia suave a lo largo del trazo (en las esquinas la plumilla gira de golpe) */
+  const Ws = smoothP(M.X, M.Y, W, 1.2);
+  for (let i = 0; i < n; i++) { S[i * 3] = M.X[i]; S[i * 3 + 1] = M.Y[i]; S[i * 3 + 2] = Ws[i] + ex; }
+  c.beginPath(); contorno(c, S); c.fill();
+}
+
+/* live: { rec, pred } para el trazo que se está escribiendo con pluma o bolígrafo */
+export function drawStroke(c, s, fast = false, live = null) {
   if (!s.p || !s.p.length) return;
-  const P = cleanPts(s.p);
   c.save();
   /* muy alejado (miniaturas, vista de lejos): una línea simple basta */
   if (fast && s.t !== 'marcador') {
     c.strokeStyle = s.c; c.lineCap = 'round'; c.lineJoin = 'round';
     if (s.t === 'lapiz') { c.globalAlpha = .7; c.lineWidth = s.w * .8; } else c.lineWidth = s.w * (s.t === 'pincel' ? 1.1 : .95);
-    path(c, P); c.stroke(); c.restore(); return;
+    path(c, cleanPts(s.p, s)); c.stroke(); c.restore(); return;
   }
-  const t = c.getTransform(), k = Math.hypot(t.a, t.b) || 1, R = radii(s, P);
+  const t = c.getTransform(), k = Math.hypot(t.a, t.b) || 1;
+  if (s.t === 'pluma' || s.t === 'boli') { drawB(c, s, k, live); c.restore(); return; }
+  const P = cleanPts(s.p, s), R = radii(s, P);
   if (s.t === 'marcador') {
-    capsules(c, spine(P, R, Math.max(2 / k, R[0] * .45), Math.max(.9 / k, R[0] * .2), .12));
+    c.beginPath(); contorno(c, spine(P, R, Math.max(2 / k, R[0] * .45), Math.max(.9 / k, R[0] * .2), .12));
     c.globalCompositeOperation = 'multiply'; c.globalAlpha = .45; c.fillStyle = s.c;
   } else {
-    capsules(c, spine(P, R, Math.max(.12, Math.min(3, 2 / k)), Math.min(1.2, .9 / k), .25));
+    const S = spine(P, R, Math.max(.12, Math.min(3, 2 / k)), Math.min(1.2, .9 / k), .25), ex = edgeEx() / k;
+    if (ex) for (let i = 2; i < S.length; i += 3) S[i] += ex;
+    c.beginPath(); contorno(c, S);
     if (s.t === 'lapiz') {
       let a = 0; for (const q of P) a += (.6 + .4 * q[2]) / Math.sqrt(tiltK(q));
       const g = grainPattern(c, s.c), z = 1.15 / k;
@@ -212,7 +302,9 @@ export function drawStroke(c, s, fast = false) {
   }
   c.fill(); c.restore();
 }
-export function strokePad(s) { return s.t === 'marcador' ? s.w * 1.7 : s.t === 'pincel' ? s.w * 1.2 : s.t === 'lapiz' ? s.w * 1.8 : s.w * 1.1; }
+/* cuánto sobresale la tinta de los puntos (la curva de la pluma y del bolígrafo puede pasar hasta ~0,6 px
+   de la pantalla de cuando se escribió más allá de ellos) */
+export function strokePad(s) { return s.t === 'marcador' ? s.w * 1.7 : s.t === 'pincel' ? s.w * 1.2 : s.t === 'lapiz' ? s.w * 1.8 : s.w * 1.1 + Math.max(0, .6 / zOf(s) - .5); }
 
 /* ---- cajas ---- */
 const BB = new WeakMap();

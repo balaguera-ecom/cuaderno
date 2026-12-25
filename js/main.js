@@ -8,8 +8,8 @@ import { clearThumbs } from './thumbs.js';
 import { toast, modal, closePop, $, sleep } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.2.2';
-const NEWS = '1.2.2'; /* sube este número para mostrar «Novedades» una vez */
+const VERSION = '1.3.0';
+const NEWS = '1.3.0'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };
 let cur = null, seq = 0, lockAfter = 0, idleLock = 5, curtain = true, hiddenAt = 0, lastAct = Date.now(), lockTok = 0;
@@ -87,8 +87,9 @@ async function opened(info = {}) {
     await modal({
       title: 'Novedades', wide: true,
       body: `<ul class="tips">
-        <li><b>Tinta más lisa:</b> la pluma y el bolígrafo ya no salen con el borde en escalones, también en lo que ya habías escrito.</li>
-        <li><b>El borrador borra todo el camino,</b> aunque lo pases rápido o borres varias cosas seguidas.</li></ul>`,
+        <li><b>Tinta nueva:</b> la pluma y el bolígrafo trazan curvas lisas, con el borde suave, también en lo que ya habías escrito. Es la tinta B que elegiste en la prueba.</li>
+        <li><b>La tinta va más pegada a la punta:</b> mientras escribes se adelanta siguiendo la curva que vas haciendo.</li>
+        <li><b>Con zoom también:</b> la tinta sigue a la mano igual de cerca aunque escribas con la hoja agrandada.</li></ul>`,
       actions: [{ label: 'Entendido', primary: true, value: true }]
     });
   }
