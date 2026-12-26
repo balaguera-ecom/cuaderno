@@ -172,8 +172,8 @@ export class Editor {
   _renderDrawer() {
     const id = this.curId(), m = id && st.index.pages[id], t = this._text;
     let body;
-    if (!m || !m.n) body = `<p class="mute">Cuando escribas en esta hoja, Claude podrá leerla desde el Mac.</p>`;
-    else if (!t) body = `<p class="mute">Claude todavía no ha leído esta hoja.</p><p class="mute">En el Mac abre el proyecto <b>diario</b> en Claude Code y escribe: <i>lee mis páginas nuevas</i>.</p>`;
+    if (!m || !m.n) body = `<p class="mute">Cuando escribas en esta hoja, Claude podrá leerla.</p>`;
+    else if (!t) body = `<p class="mute">Claude todavía no ha leído esta hoja.</p><p class="mute">Abre tu cuaderno en Claude (en la nube o en el Mac) y escribe: <i>lee mis páginas nuevas</i>.</p>`;
     else {
       const at = typeof t.at === 'number' ? t.at : Date.parse(t.at) || 0;
       const tab = this._tab === 'texto' || !t.limpio ? 'texto' : 'limpio';

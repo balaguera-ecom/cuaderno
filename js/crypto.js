@@ -1,7 +1,8 @@
 /* Cifrado. Todo sale del iPad ya cifrado con tu contraseña: GitHub y la copia de seguridad
    solo guardan datos ilegibles. AES-256-GCM con la llave del cuaderno; esa llave se guarda
    envuelta con tu contraseña (PBKDF2-SHA256), con el código de recuperación y, en este iPad,
-   con Touch ID / Face ID o con tu código de 6 números. El mismo formato lo lee la herramienta del Mac. */
+   con Touch ID / Face ID o con tu código de 6 números. El mismo formato lo leen las herramientas de Claude
+   en el Mac y en la nube. */
 
 const te = new TextEncoder(), td = new TextDecoder();
 const S = crypto.subtle;
@@ -65,6 +66,11 @@ export async function makeKeyfile(raw, password, recovery) {
     pw: await wrapWithSecret(raw, password, ITER_PW),
     rec: await wrapWithSecret(raw, normRecovery(recovery), ITER_REC)
   };
+}
+/* nube.json: la llave del cuaderno envuelta con una llave aparte, solo para Claude en la nube.
+   Si la quitas en Ajustes, esa llave deja de abrir el cuaderno. No sirve para abrir la app. */
+export async function makeCloudKey(raw, code) {
+  return { v: 1, app: 'cuaderno', tipo: 'nube', creada: new Date().toISOString(), w: await wrapWithSecret(raw, normRecovery(code), ITER_REC) };
 }
 export async function openKeyfile(kf, secret) {
   try { return await unwrapWithSecret(kf.pw, secret); } catch (e) { /* quizá es el código de recuperación */ }

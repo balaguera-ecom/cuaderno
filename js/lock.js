@@ -1,8 +1,8 @@
 /* Bloqueo: crear la contraseña y el código de recuperación, elegir Touch ID / Face ID o un código de 6 números,
    abrir el cuaderno y recuperarlo desde GitHub o desde una copia. */
 import * as C from './crypto.js';
-import { files, kv, putFile, P, unlock, st } from './store.js';
-import { el, esc, I, toast, modal, sleep, bio } from './ui.js';
+import { files, kv, putFile, delFile, P, unlock, st } from './store.js';
+import { el, esc, I, toast, modal, sleep, bio, confirmBox } from './ui.js';
 import * as sync from './sync.js';
 
 let root = null, onOpen = null;
@@ -375,6 +375,42 @@ export async function newRecovery() {
   await writeKeyfile(kf);
   await modal({ title: 'Tu código nuevo', body: `<p>El código anterior ya no sirve. Anota este en papel.</p><div class="code">${code.split('-').map(g => `<span>${g}</span>`).join('')}</div>`, dismiss: false, actions: [{ label: 'Ya lo anoté', primary: true, value: true }] });
 }
+/* ---------- Claude en la nube: una llave aparte, que solo sirve allá ----------
+   Se guarda envuelta en nube.json (en GitHub, junto al cuaderno). Quitarla borra ese archivo
+   y la llave que pegaste en Claude deja de abrir el cuaderno. */
+export async function readCloud() {
+  const r = await files.get(P.cloud);
+  if (!r || !r.data || r.del) return null;
+  try { return JSON.parse(C.utf8.dec(r.data)); } catch (e) { return null; }
+}
+export async function cloudKey(again) {
+  if (!(await checkCurrent(again ? 'Llave nueva para la nube' : 'Llave para Claude en la nube'))) return false;
+  const code = C.newRecoveryCode();
+  await putFile(P.cloud, C.utf8.enc(JSON.stringify(await C.makeCloudKey(st.raw, code), null, 1)));
+  const line = `CUADERNO_NUBE=${code}`;
+  await modal({
+    title: 'Tu llave para Claude en la nube', dismiss: false,
+    body: `<p>Cópiala y pégala en Claude: en <b>claude.ai/code</b>, en las variables del entorno <b>Diario</b>.</p>
+      <div class="code">${code.split('-').map(g => `<span>${g}</span>`).join('')}</div>
+      <button type="button" class="btn big" data-copy>${I.copy} Copiar la línea</button>
+      <p class="mute sm">Solo se muestra esta vez.${again ? ' La llave anterior ya no sirve.' : ''} Si la pierdes, crea otra aquí. No sirve para abrir la app.</p>`,
+    actions: [{ label: 'Listo', primary: true, value: true }],
+    onOpen: b => {
+      b.querySelector('[data-copy]').onclick = async () => {
+        try { await navigator.clipboard.writeText(line); toast('Copiada'); }
+        catch (e) { toast('No se pudo copiar: escríbela a mano'); }
+      };
+    }
+  });
+  return true;
+}
+export async function cloudOff() {
+  if (!(await confirmBox('Quitar a Claude en la nube', 'La llave que pegaste en Claude deja de abrir tu cuaderno. Bórrala también del entorno «Diario» en claude.ai/code.', 'Quitar', true))) return false;
+  await delFile(P.cloud);
+  toast('Claude en la nube ya no puede abrir tu cuaderno', { ms: 3000 });
+  return true;
+}
+
 export async function quickOptions() {
   const prf = await C.prfCheck(), quick = await kv.get('quick'), B = bio();
   const box = el(`<div class="opts">

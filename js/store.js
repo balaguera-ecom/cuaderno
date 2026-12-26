@@ -38,7 +38,7 @@ export const files = {
 };
 
 export const P = {
-  keyfile: 'llave.json', index: 'i.bin',
+  keyfile: 'llave.json', index: 'i.bin', cloud: 'nube.json',
   doc: id => `p/${id}.bin`, img: id => `f/${id}.bin`, snap: id => `s/${id}.bin`,
   text: id => `t/${id}.bin`, cdoc: id => `c/${id}.bin`, clist: 'c/lista.bin'
 };
@@ -201,7 +201,7 @@ export async function imageBytes(id) {
   return (await C.openBytes(st.dek, P.img(id), r.data)).plain;
 }
 
-/* ---- lo que escribe Claude desde el Mac ---- */
+/* ---- lo que escribe Claude (desde el Mac o desde la nube) ---- */
 export async function getText(pageId) { try { return await readJSON(P.text(pageId)); } catch (e) { return null; } }
 export async function claudeList() { try { return (await readJSON(P.clist)) || { docs: [] }; } catch (e) { return { docs: [] }; } }
 export async function claudeDoc(id) { try { return await readJSON(P.cdoc(id)); } catch (e) { return null; } }

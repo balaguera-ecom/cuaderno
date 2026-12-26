@@ -8,8 +8,8 @@ import { clearThumbs } from './thumbs.js';
 import { toast, modal, closePop, $, sleep } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.3.2';
-const NEWS = '1.3.1'; /* sube este número para mostrar «Novedades» una vez */
+const VERSION = '1.4.0';
+const NEWS = '1.4.0'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };
 let cur = null, seq = 0, lockAfter = 0, idleLock = 5, curtain = true, hiddenAt = 0, lastAct = Date.now(), lockTok = 0;
@@ -78,7 +78,7 @@ async function opened(info = {}) {
         <li><b>Toca con dos dedos para deshacer</b> y con tres para rehacer.</li>
         <li><b>Al terminar una línea, una caja o una flecha, deja la punta quieta</b> un momento y se endereza.</li>
         <li><b>Tu página de hoy aparece sola.</b> En Inicio están el calendario, tus cuadernos y tus proyectos.</li>
-        <li><b>Para que Claude lo lea desde el Mac,</b> conecta GitHub en Ajustes.</li></ul>`,
+        <li><b>Para que Claude lo lea,</b> conecta GitHub en Ajustes.</li></ul>`,
       actions: [{ label: 'Empezar a escribir', primary: true, value: true }]
     });
     setPref('news', NEWS);
@@ -87,8 +87,8 @@ async function opened(info = {}) {
     await modal({
       title: 'Novedades', wide: true,
       body: `<ul class="tips">
-        <li><b>Alejar y acercar con el dedo gordo:</b> el pellizco con el dedo gordo y el índice ya coge. Antes la app a veces confundía el dedo gordo con la palma de la mano y lo ignoraba.</li>
-        <li><b>La tinta B sigue igual:</b> curvas lisas y pegada a la punta.</li></ul>`,
+        <li><b>Claude en la nube:</b> Claude puede leer tu cuaderno desde su app, sin el Mac prendido. Se activa en Ajustes › Claude, con una llave aparte.</li>
+        <li><b>Pedirle algo a Claude</b> también funciona desde la nube: la respuesta llega a «De Claude».</li></ul>`,
       actions: [{ label: 'Entendido', primary: true, value: true }]
     });
   }
@@ -138,7 +138,7 @@ addEventListener('pagehide', () => { if (st.dek) flush().catch(() => {}); });
 for (const k of ['pointerdown', 'pointermove', 'keydown', 'wheel']) document.addEventListener(k, () => { lastAct = Date.now(); }, { capture: true, passive: true });
 setInterval(() => { if (idleLock > 0 && !document.hidden && isOpen() && Date.now() - lastAct >= idleLock * 60000) doLock(); }, 10000);
 
-/* cambios que llegan de GitHub (otro iPad o Claude desde el Mac) */
+/* cambios que llegan de GitHub (otro iPad, o Claude desde el Mac o la nube) */
 on('index-replaced', () => { if (cur && !cur.editor) render(); });
 on('claude', () => { if (cur && (cur.home || cur.claude)) render(); });
 on('sync', () => { document.querySelectorAll('[data-sync]').forEach(x => { x.innerHTML = V.syncLine(); }); });

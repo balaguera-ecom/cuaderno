@@ -68,7 +68,7 @@ async function moveDialog(id, ctx) {
   if (!copy) ctx.reload();
 }
 
-/* ---------- pedirle algo a Claude (lo hace en el Mac) ---------- */
+/* ---------- pedirle algo a Claude (lo hace la próxima vez que lo abras, en la nube o en el Mac) ---------- */
 export async function askClaude(ref) {
   const opts = [
     { label: 'Resumen de la semana', sub: 'Lo que escribiste en los últimos 7 días', icon: I.cal, value: 'resumen' },
@@ -76,7 +76,7 @@ export async function askClaude(ref) {
     ...(ref ? [{ label: 'Plan con este tablero', sub: 'Pasos concretos a partir de tus ideas', icon: I.board, value: 'plan' }] : []),
     { label: 'Una pregunta', sub: 'Sobre lo que has escrito', icon: I.spark, value: 'pregunta' }
   ];
-  const kind = await choose('Pedirle algo a Claude', opts, { text: 'Claude lo hace la próxima vez que abras el proyecto diario en el Mac. La respuesta aparece aquí, en «De Claude».' });
+  const kind = await choose('Pedirle algo a Claude', opts, { text: 'Claude lo hace la próxima vez que abras tu cuaderno en Claude. La respuesta aparece aquí, en «De Claude».' });
   if (!kind) return false;
   let text = '';
   if (kind === 'pregunta') { text = await ask('Tu pregunta para Claude', '', { placeholder: 'Ej. ¿Qué me ha preocupado este mes?', ok: 'Anotar' }); if (!text || !text.trim()) return false; }
@@ -85,7 +85,7 @@ export async function askClaude(ref) {
   if (text.trim()) a.text = text.trim();
   (st.index.asks ||= []).push(a);
   touchIndex();
-  toast('Anotado. Claude lo verá al abrir el proyecto diario en el Mac', { ms: 3200 });
+  toast('Anotado. Claude lo verá la próxima vez que abras tu cuaderno en Claude', { ms: 3200 });
   return true;
 }
 const ASK_NAME = { resumen: 'Resumen de la semana', tareas: 'Lista de pendientes', plan: 'Plan con un tablero', pregunta: 'Pregunta' };
@@ -100,7 +100,7 @@ function reconcileAsks(list) {
 function asksHtml() {
   const asks = st.index.asks || [];
   if (!asks.length) return '';
-  return `<ul class="asks">${asks.map(a => `<li><i class="spin slow"></i><span><b>${esc(ASK_NAME[a.kind] || 'Pedido')}</b>${a.text ? `<small>${esc(a.text)}</small>` : ''}<small>Esperando al Mac · ${esc(ago(a.at))}</small></span><button type="button" class="ib sm" data-cancel="${a.id}" aria-label="Cancelar">${I.x}</button></li>`).join('')}</ul>`;
+  return `<ul class="asks">${asks.map(a => `<li><i class="spin slow"></i><span><b>${esc(ASK_NAME[a.kind] || 'Pedido')}</b>${a.text ? `<small>${esc(a.text)}</small>` : ''}<small>Esperando a Claude · ${esc(ago(a.at))}</small></span><button type="button" class="ib sm" data-cancel="${a.id}" aria-label="Cancelar">${I.x}</button></li>`).join('')}</ul>`;
 }
 function cancelAsk(id) {
   st.index.asks = (st.index.asks || []).filter(a => a.id !== id);
@@ -168,7 +168,7 @@ export async function homeView(box, m, ctx) {
         ${asksHtml()}
         ${tareas ? `<a class="cdoc pin" href="#/claude/${esc(tareas.id)}"><b>${I.check} ${esc(tareas.title || 'Pendientes')}</b><small>Actualizado ${esc(ago(docAt(tareas)))}</small></a>` : ''}
         ${docs.filter(d => d !== tareas).slice(0, 5).map(d => `<a class="cdoc" href="#/claude/${esc(d.id)}"><b>${esc(d.title || 'Sin título')}</b><small>${esc(KIND[d.kind] || 'Nota')} · ${esc(ago(docAt(d)))}</small></a>`).join('')}
-        ${!docs.length && !(st.index.asks || []).length ? `<p class="mute">Aquí aparecen los resúmenes, planes y respuestas que Claude prepara desde el Mac con lo que escribes.</p>` : ''}
+        ${!docs.length && !(st.index.asks || []).length ? `<p class="mute">Aquí aparecen los resúmenes, planes y respuestas que Claude prepara con lo que escribes.</p>` : ''}
       </section>
     </main></div>`;
   const root = box.firstElementChild;
@@ -476,7 +476,7 @@ export async function claudeView(box, m, ctx) {
   box.innerHTML = `<div class="pg clv"><header class="tbar"><a class="ib" href="#/inicio" aria-label="Inicio">${I.back}</a><h1>De Claude</h1><span class="sp"></span><button type="button" class="btn sm" data-a="ask">${I.spark} Pedirle algo</button></header>
     <div class="col">${asksHtml()}
     ${docs.map(d => `<a class="cdoc" href="#/claude/${esc(d.id)}"><b>${esc(d.title || 'Sin título')}</b><small>${esc(KIND[d.kind] || 'Nota')} · ${esc(ago(docAt(d)))}</small></a>`).join('')}
-    ${docs.length ? '' : `<div class="empty-note"><p><b>Aún no hay nada de Claude.</b></p><p class="mute">Cuando abras el proyecto <b>diario</b> en Claude Code (en el Mac), Claude lee tus páginas nuevas, las pasa a texto y deja aquí lo que le pidas: resúmenes, pendientes, planes o respuestas.</p></div>`}
+    ${docs.length ? '' : `<div class="empty-note"><p><b>Aún no hay nada de Claude.</b></p><p class="mute">Cuando abras tu cuaderno en Claude (en la nube o en el Mac), Claude lee tus páginas nuevas, las pasa a texto y deja aquí lo que le pidas: resúmenes, pendientes, planes o respuestas.</p></div>`}
     </div></div>`;
   box.addEventListener('click', async e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -512,7 +512,8 @@ export async function settingsView(box, m, ctx) {
         <div class="row"><span><b>Descargar copia</b><small>Guárdala en Archivos o en otra parte segura</small></span><button type="button" class="btn sm" data-a="backup">${I.download} Descargar</button></div>
       </section>
       <section class="card"><h2>${I.spark} Claude</h2>
-        <p class="mute">Claude solo lee tu cuaderno desde el proyecto <b>diario</b> en el Mac, con tu contraseña. Ningún otro proyecto tiene la llave.</p>
+        <p class="mute">Claude lee tu cuaderno desde el proyecto <b>diario</b> en el Mac, con tu contraseña, o desde <b>Claude en la nube</b>, con una llave aparte que creas aquí. Ningún otro proyecto tiene la llave.</p>
+        <div data-cloud></div>
       </section>
       <p class="mute center sm">Cuaderno · versión ${esc(ctx.version)}</p>
     </div></div>`;
@@ -522,7 +523,7 @@ export async function settingsView(box, m, ctx) {
     if (!s.on) {
       const note = s.foreign ? `<p class="msg">En <b>${esc(s.foreign)}</b> hay otro cuaderno. Para no mezclarlos, este ya no se guarda ahí. Puedes conectarlo a otro depósito privado.</p>`
         : s.lost ? `<p><b>Este cuaderno estaba en GitHub.</b> Para seguir guardando ahí, pega otra vez tu llave de acceso y toca «Conectar».</p>` : '';
-      gh.innerHTML = `${note}<p class="mute">Guarda tus páginas cifradas en tu depósito privado <b>cuaderno-datos</b>. Así Claude puede leerlas desde el Mac y no se pierden si cambias de iPad.</p>
+      gh.innerHTML = `${note}<p class="mute">Guarda tus páginas cifradas en tu depósito privado <b>cuaderno-datos</b>. Así Claude puede leerlas y no se pierden si cambias de iPad.</p>
         <form class="ghf" autocomplete="off"><label class="lbl">Depósito</label><input class="inp" name="repo" value="${esc(sync.guessRepo() || 'balaguera-ecom/cuaderno-datos')}" autocapitalize="off" spellcheck="false">
         <label class="lbl">Llave de acceso (token)</label><input class="inp" name="tok" type="password" placeholder="github_pat_…" autocapitalize="off" spellcheck="false" autocomplete="off">
         <small class="hint">Créala en github.com → Settings → Developer settings → Fine-grained tokens. Solo con acceso a cuaderno-datos y permiso Contents: Read and write.</small>
@@ -540,7 +541,26 @@ export async function settingsView(box, m, ctx) {
     }
   };
   drawGh();
-  const offSync = on('sync', () => { if (!gh.querySelector('form')) drawGh(); else if (sync.state.on) drawGh(); });
+  /* Claude en la nube: crear, cambiar o quitar su llave */
+  const cloudBox = root.querySelector('[data-cloud]');
+  let cloudOn = null;
+  const drawCloud = async () => {
+    const k = await lock.readCloud(), con = sync.state.on;
+    cloudOn = con;
+    const since = k && k.creada ? new Date(k.creada).toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
+    const activo = `Activo${since ? ' desde el ' + esc(since) : ''}.`;
+    cloudBox.innerHTML = k && !con
+      ? `<div class="row"><span><b>Claude en la nube</b><small>${activo} Para cambiar o quitar su llave, primero conecta GitHub, arriba.</small></span></div>`
+      : k
+      ? `<div class="row"><span><b>Claude en la nube</b><small>${activo} Lee tu cuaderno desde la app de Claude, sin el Mac.</small></span><button type="button" class="btn sm" data-a="cloudnew">Llave nueva</button></div>
+        <div class="row"><span><b>Quitar el acceso</b><small>La llave que pegaste en Claude deja de abrir tu cuaderno</small></span><button type="button" class="btn sm" data-a="cloudoff">Quitar</button></div>`
+      : `<div class="row"><span><b>Claude en la nube</b><small>${con ? 'Apagado. Actívalo para que Claude lea tu cuaderno desde su app, sin el Mac.' : 'Primero conecta GitHub, arriba.'}</small></span>${con ? `<button type="button" class="btn sm" data-a="cloudon">${I.key} Crear llave</button>` : ''}</div>`;
+  };
+  drawCloud();
+  const offSync = on('sync', () => {
+    if (!gh.querySelector('form')) drawGh(); else if (sync.state.on) drawGh();
+    if (sync.state.on !== cloudOn) drawCloud();
+  });
   root.addEventListener('click', async e => {
     const b = e.target.closest('button'); if (!b) return;
     const g = b.closest('[data-set]');
@@ -559,6 +579,8 @@ export async function settingsView(box, m, ctx) {
       case 'rec': await lock.newRecovery(); break;
       case 'lock': ctx.lock(); break;
       case 'syncnow': sync.syncNow(); break;
+      case 'cloudon': case 'cloudnew': if (await lock.cloudKey(b.dataset.a === 'cloudnew')) { await drawCloud(); sync.syncNow(); } break;
+      case 'cloudoff': if (await lock.cloudOff()) { await drawCloud(); sync.syncNow(); } break;
       case 'disc': if (await confirmBox('Desconectar GitHub', 'Este iPad deja de subir y traer cambios. Nada se borra.', 'Desconectar')) { await sync.disconnect(); drawGh(); } break;
       case 'backup': {
         b.disabled = true;

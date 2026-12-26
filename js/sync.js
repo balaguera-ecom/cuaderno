@@ -20,7 +20,8 @@ function parseRepo(s) {
   if (!m) throw new Error('Escribe el depósito así: usuario/cuaderno-datos');
   return { owner: m[1], repo: m[2] };
 }
-export const isOurs = p => p === P.keyfile || p === P.index || /^[pfstc]\/[\w.-]+\.bin$/.test(p);
+/* nube.json: la llave del cuaderno envuelta con la llave para Claude en la nube (solo si la activas) */
+export const isOurs = p => p === P.keyfile || p === P.index || p === P.cloud || /^[pfstc]\/[\w.-]+\.bin$/.test(p);
 
 /* ---- GitHub ---- */
 async function gh(c, method, path, body) {

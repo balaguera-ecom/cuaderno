@@ -1,5 +1,5 @@
 /* Guarda la app en el iPad para que abra sin internet. Solo archivos de la app: tus páginas nunca pasan por aquí. */
-const V = 'cuaderno-1.3.2';
+const V = 'cuaderno-1.4.0';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/main.js', 'js/views.js', 'js/editor.js', 'js/surface.js', 'js/toolbar.js', 'js/ink.js', 'js/curvas.js', 'js/shapes.js',
