@@ -38,6 +38,12 @@ async function opened(raw, info = {}) {
   hide();
   onOpen && onOpen(info);
 }
+/* un cuaderno nuevo o recuperado empieza limpio en este iPad: sin la conexión con GitHub de otro cuaderno
+   ni su Touch ID o código de 6 números */
+async function freshDevice() {
+  await sync.forget();
+  for (const k of ['quick', 'quickAsked', 'pinFails']) await kv.del(k);
+}
 
 /* ---------- bienvenida ---------- */
 function screenWelcome() {
@@ -92,6 +98,7 @@ function screenRecovery(pw) {
     b.onclick = async () => {
       busy(c, true, 'Preparando el cifrado…'); await sleep(30);
       const raw = C.newDek();
+      await freshDevice(); await files.clear(); /* sin restos de una recuperación que se cortó */
       await writeKeyfile(await C.makeKeyfile(raw, pw, code));
       screenQuick(raw, true);
     };
@@ -233,24 +240,30 @@ function unlockPassword(message) {
       e.preventDefault();
       if (!i.value) return;
       busy(c, true, 'Abriendo…');
-      const kf = await readKeyfile();
-      let raw = null, viaRec = false;
-      try { raw = await C.unwrapWithSecret(kf.pw, i.value); } catch (x) {
-        const n = C.normRecovery(i.value);
-        if (kf.rec && n.length === 25) { try { raw = await C.unwrapWithSecret(kf.rec, n); viaRec = true; } catch (y) {} }
-      }
+      const { raw, viaRec } = await tryOpen(await readKeyfile(), i.value);
       if (!raw) { busy(c, false); i.value = ''; i.classList.add('bad'); toast('Esa contraseña no abre el cuaderno'); return; }
-      const quick = await kv.get('quick'), asked = await kv.get('quickAsked');
-      if (viaRec) { await opened(raw, { viaRec: true }); return; }
-      if (!quick && !asked) return screenQuick(raw, false);
-      await opened(raw);
+      await afterPassword(raw, viaRec);
     };
-    c.querySelector('[data-a=rec]').onclick = () => modal({
-      title: 'Usa tu código de recuperación',
-      body: '<p>Escribe en el campo de la contraseña el código de 25 letras y números que anotaste en papel. Luego podrás crear una contraseña nueva.</p><p>Sin la contraseña y sin el código, nadie puede abrir el cuaderno.</p>'
-    });
+    c.querySelector('[data-a=rec]').onclick = recHelp;
   });
 }
+/* la contraseña, o el código de recuperación escrito en el mismo campo */
+async function tryOpen(kf, value) {
+  try { return { raw: await C.unwrapWithSecret(kf.pw, value), viaRec: false }; } catch (x) {}
+  const n = C.normRecovery(value);
+  if (kf.rec && n.length === 25) { try { return { raw: await C.unwrapWithSecret(kf.rec, n), viaRec: true }; } catch (y) {} }
+  return { raw: null, viaRec: false };
+}
+async function afterPassword(raw, viaRec) {
+  if (viaRec) return opened(raw, { viaRec: true });
+  const quick = await kv.get('quick'), asked = await kv.get('quickAsked');
+  if (!quick && !asked) return screenQuick(raw, false);
+  await opened(raw);
+}
+const recHelp = () => modal({
+  title: 'Usa tu código de recuperación',
+  body: '<p>Escribe en el campo de la contraseña el código de 25 letras y números que anotaste en papel. Luego podrás crear una contraseña nueva.</p><p>Sin la contraseña y sin el código, nadie puede abrir el cuaderno.</p>'
+});
 
 /* ---------- recuperar en un iPad nuevo ---------- */
 function screenRestore() {
@@ -268,7 +281,7 @@ function screenRestore() {
       f.onchange = async () => {
         const file = f.files[0]; f.remove(); if (!file) return;
         busy(c, true, 'Leyendo la copia…');
-        try { const n = await sync.importBackup(file); toast(`${n} archivos recuperados`); unlockPassword('Copia lista. Escribe tu contraseña.'); }
+        try { await freshDevice(); const n = await sync.importBackup(file); toast(`${n} archivos recuperados`); unlockPassword('Copia lista. Escribe tu contraseña.'); }
         catch (e) { busy(c, false); toast(e.message || 'No se pudo leer la copia'); }
       };
       f.click();
@@ -282,7 +295,7 @@ function screenRestoreGithub() {
       <label class="lbl">Depósito</label><input class="inp" id="repo" value="${esc(guess)}" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="usuario/cuaderno-datos">
       <label class="lbl">Llave de acceso</label><input class="inp" id="tok" type="password" autocomplete="off" placeholder="github_pat_…" spellcheck="false">
       <small class="hint">La misma llave que creaste para este cuaderno.</small>
-      <button class="btn pri big">Traer mis páginas</button>
+      <button class="btn pri big">Seguir</button>
     </form><p class="msg" hidden></p>`, c => {
     c.querySelector('.lk-back').onclick = () => screenRestore();
     c.querySelector('form').onsubmit = async e => {
@@ -290,12 +303,36 @@ function screenRestoreGithub() {
       const repo = c.querySelector('#repo').value.trim(), token = c.querySelector('#tok').value.trim();
       const m = c.querySelector('.msg');
       busy(c, true, 'Conectando…');
-      try {
-        const n = await sync.restoreFromGithub({ repo, token }, t => { const s = c.querySelector('.lk-busy span'); if (s) s.textContent = t; });
-        if (!(await readKeyfile())) throw new Error('Ese depósito no tiene un cuaderno');
-        unlockPassword(`${n} archivos traídos. Escribe tu contraseña.`);
-      } catch (x) { busy(c, false); m.hidden = false; m.textContent = x.message || 'No se pudo conectar'; }
+      try { restorePassword(await sync.restoreBegin({ repo, token })); }
+      catch (x) { busy(c, false); m.hidden = false; m.textContent = x.message || 'No se pudo conectar'; }
     };
+  });
+}
+/* la contraseña se pide antes de traer las páginas: así la conexión con GitHub queda guardada desde el principio */
+function restorePassword(pre) {
+  show(`<button class="ib lk-back" aria-label="Volver">${I.back}</button>${LOGO}<h1>Tu contraseña</h1>
+    <p>La de ese cuaderno. Después se traen tus páginas.</p>
+    <form autocomplete="on">
+      <input type="text" name="username" autocomplete="username" value="Cuaderno" hidden readonly>
+      <input class="inp" type="password" id="pw" autocomplete="current-password" placeholder="Contraseña" enterkeyhint="go">
+      <button class="btn pri big">Traer mis páginas</button>
+    </form><p class="msg" hidden></p>
+    <button class="btn link" data-a="rec">Olvidé la contraseña</button>`, c => {
+    c.querySelector('.lk-back').onclick = () => screenRestoreGithub();
+    const i = c.querySelector('#pw'), m = c.querySelector('.msg');
+    setTimeout(() => i.focus(), 80);
+    c.querySelector('form').onsubmit = async e => {
+      e.preventDefault();
+      if (!i.value) return;
+      busy(c, true, 'Abriendo…'); m.hidden = true;
+      const { raw, viaRec } = await tryOpen(pre.kf, i.value);
+      if (!raw) { busy(c, false); i.value = ''; i.classList.add('bad'); toast('Esa contraseña no abre ese cuaderno'); return; }
+      await freshDevice();
+      try { await sync.restoreFinish(pre, raw, t => { const s = c.querySelector('.lk-busy span'); if (s) s.textContent = t; }); }
+      catch (x) { busy(c, false); m.hidden = false; m.textContent = x.message || 'No se pudieron traer las páginas. Intenta otra vez.'; return; }
+      await afterPassword(raw, viaRec);
+    };
+    c.querySelector('[data-a=rec]').onclick = recHelp;
   });
 }
 

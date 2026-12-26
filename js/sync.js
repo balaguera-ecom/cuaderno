@@ -6,8 +6,9 @@ import { st, files, kv, putFile, delFile, P, emit, on, flush, getDoc, loadImage,
 import { renderDoc } from './ink.js';
 import { longDate } from './model.js';
 
-export const state = { on: false, busy: false, last: 0, error: '', pending: 0, offline: false };
-let cfg = null, pendingCfg = null, timer = 0, running = null, again = false;
+/* lost: el cuaderno estuvo en GitHub pero ya no tiene la llave; foreign: en el depósito hay otro cuaderno */
+export const state = { on: false, busy: false, last: 0, error: '', pending: 0, offline: false, lost: false, foreign: '' };
+let cfg = null, timer = 0, running = null, again = false;
 const apiBase = () => localStorage.getItem('cuaderno.api') || 'https://api.github.com';
 
 export function guessRepo() {
@@ -62,20 +63,19 @@ async function pool(items, n, fn) {
 }
 
 /* ---- configuración: la llave de GitHub se guarda cifrada en este iPad ---- */
-async function storeCfg(c) {
-  const tok = await C.sealBytes(st.dek, 'sync-token', 2, C.utf8.enc(c.token));
+async function storeCfg(c, dek = st.dek) {
+  const tok = await C.sealBytes(dek, 'sync-token', 2, C.utf8.enc(c.token));
   await kv.set('sync', { owner: c.owner, repo: c.repo, branch: c.branch, tok });
 }
 export async function init() {
   /* la configuración nueva se arma aparte: si una subida sigue en camino (al volver a abrir), no se queda sin ella */
   let c = null;
-  if (pendingCfg) { await storeCfg(pendingCfg); c = pendingCfg; pendingCfg = null; }
-  else {
-    const s = await kv.get('sync');
-    if (s) { try { const { plain } = await C.openBytes(st.dek, 'sync-token', s.tok); c = { owner: s.owner, repo: s.repo, branch: s.branch, token: C.utf8.dec(plain) }; } catch (e) { console.warn(e); } }
-  }
+  const s = await kv.get('sync');
+  if (s) { try { const { plain } = await C.openBytes(st.dek, 'sync-token', s.tok); c = { owner: s.owner, repo: s.repo, branch: s.branch, token: C.utf8.dec(plain) }; } catch (e) { console.warn(e); } }
   cfg = c;
   state.on = !!cfg; state.last = (await kv.get('syncLast')) || 0; state.error = '';
+  state.foreign = cfg ? '' : (await kv.get('syncForeign')) || '';
+  state.lost = !cfg && !state.foreign && !!(await kv.get('syncHead'));
   state.pending = await countDirty();
   emit('sync', state);
   if (cfg) syncSoon(1200);
@@ -89,12 +89,59 @@ export async function connect(repoStr, token) {
   const info = await gh(c, 'GET', '');
   if (!info.private) throw new Error('Ese depósito es público. Para tu diario usa uno privado.');
   c.branch = info.default_branch || 'main';
-  await storeCfg(c); cfg = c; state.on = true; state.error = '';
-  await kv.del('syncHead');
+  await checkSame(c); /* antes de guardar nada: si allá hay otro cuaderno, no se conecta */
+  await storeCfg(c); cfg = c; state.on = true; state.error = ''; state.lost = false; state.foreign = '';
+  await kv.del('syncHead'); await kv.del('syncForeign');
   emit('sync', state);
   return syncNow();
 }
-export async function disconnect() { await kv.del('sync'); await kv.del('syncHead'); cfg = null; state.on = false; emit('sync', state); }
+export async function disconnect() {
+  await kv.del('sync'); await kv.del('syncHead'); await kv.del('syncForeign');
+  cfg = null; state.on = false; state.lost = false; state.foreign = ''; emit('sync', state);
+}
+/* cuaderno nuevo o recuperado en este iPad: ninguna conexión vieja sigue valiendo */
+export async function forget() {
+  for (const k of ['sync', 'syncHead', 'syncLast', 'syncForeign']) await kv.del(k);
+  cfg = null; clearTimeout(timer); state.on = false; state.lost = false; state.foreign = ''; state.error = '';
+}
+
+/* ---- ¿lo que hay en el depósito es este mismo cuaderno?
+   Su índice tiene que abrir con la llave de este cuaderno. Si no abre, es otro cuaderno:
+   no se sube nada ni se trae nada, para no reemplazarlo ni mezclarlo. ---- */
+async function remoteTree(c) {
+  let ref;
+  try { ref = await gh(c, 'GET', `/git/ref/heads/${c.branch}`); }
+  catch (e) { if (e.status === 409 || e.status === 404) return null; throw e; } /* depósito vacío: nada que cuidar */
+  const commit = await gh(c, 'GET', `/git/commits/${ref.object.sha}`);
+  return { head: ref.object.sha, tree: await listTree(c, commit.tree.sha) };
+}
+const known = async (path, sha) => {
+  const f = await files.get(path);
+  return !!f && (f.rsha === sha || (!!f.data && !f.del && (await C.gitSha(f.data)) === sha));
+};
+function foreignError(c) {
+  const x = new Error(`En ${c.owner}/${c.repo} ya hay otro cuaderno. Para no borrarlo, este no se guarda ahí.`);
+  x.foreign = true; return x;
+}
+async function checkSame(c, tree) {
+  if (!tree) { const r = await remoteTree(c); if (!r) return null; tree = r.tree; }
+  const sha = tree.get(P.index);
+  if (!sha) {
+    /* sin índice no hay cómo comprobar: solo vale si la llave de allá es la misma de aquí */
+    const ks = tree.get(P.keyfile);
+    if (ks && !(await known(P.keyfile, ks))) throw foreignError(c);
+    return null;
+  }
+  const data = await getBlob(c, sha); /* siempre se prueba con la llave de este cuaderno: es pequeño y no hay atajos que fallen */
+  try { await C.openJSON(st.dek, P.index, data); } catch (e) { throw foreignError(c); }
+  return { data, sha };
+}
+async function leaveForeign() {
+  const name = cfg ? `${cfg.owner}/${cfg.repo}` : '';
+  await kv.del('sync'); await kv.del('syncHead'); await kv.set('syncForeign', name);
+  cfg = null; clearTimeout(timer);
+  state.on = false; state.foreign = name; state.lost = false; state.error = ''; state.offline = false;
+}
 async function countDirty() { try { return (await files.all()).filter(f => f.dirty).length; } catch (e) { return 0; } }
 
 on('dirty', () => { if (running) again = true; else syncSoon(); });
@@ -117,6 +164,7 @@ export function syncNow() {
       return true;
     } catch (e) {
       console.warn('sync', e);
+      if (e.foreign) { await leaveForeign(); return false; }
       state.offline = !!e.offline;
       state.error = e.offline ? 'Sin conexión: se guarda en el iPad y se sube después' : e.message;
       return false;
@@ -178,6 +226,7 @@ async function cycle() {
 
 /* ---- traer lo que cambió en GitHub (por ejemplo, el texto que escribió Claude) ---- */
 async function pull(c, remote) {
+  const checked = await checkSame(c, remote); /* si allá hay otro cuaderno, se para aquí sin tocar nada */
   const local = new Map((await files.all()).map(f => [f.path, f]));
   const todo = [], docs = new Set(), texts = new Set();
   let indexData = null, claude = false;
@@ -189,8 +238,8 @@ async function pull(c, remote) {
     todo.push([path, sha, f]);
   }
   await pool(todo, 4, async ([path, sha, f]) => {
+    if (path === P.index) { indexData = checked && checked.sha === sha ? checked : { data: await getBlob(c, sha), sha }; return; }
     const data = await getBlob(c, sha);
-    if (path === P.index) { indexData = { data, sha }; return; }
     if (f && f.dirty) {
       if (path.startsWith('p/') && !(await remoteNewer(path, f.data, data))) { await files.put({ ...f, rsha: sha }); return; }
       if (!path.startsWith('p/') && !path.startsWith('t/') && !path.startsWith('c/')) { await files.put({ ...f, rsha: sha }); return; }
@@ -298,28 +347,41 @@ export async function makeSnapshots() {
   return n;
 }
 
-/* ---- recuperar todo desde GitHub en un iPad nuevo ---- */
-export async function restoreFromGithub({ repo, token }, progress = () => {}) {
+/* ---- recuperar todo desde GitHub en un iPad nuevo ----
+   1) restoreBegin revisa el depósito y trae solo la llave del cuaderno (llave.json);
+   2) con la contraseña ya puesta, restoreFinish guarda la conexión (cifrada) y trae las páginas.
+   llave.json se guarda de último: si algo se corta antes, el iPad vuelve a la bienvenida sin un cuaderno a medias. */
+export async function restoreBegin({ repo, token }) {
   const { owner, repo: name } = parseRepo(repo);
   const c = { owner, repo: name, token: String(token || '').trim() };
   if (!c.token) throw new Error('Falta la llave de acceso');
   const info = await gh(c, 'GET', '');
+  if (!info.private) throw new Error('Ese depósito es público. Para tu diario usa uno privado.');
   c.branch = info.default_branch || 'main';
-  const ref = await gh(c, 'GET', `/git/ref/heads/${c.branch}`);
-  const commit = await gh(c, 'GET', `/git/commits/${ref.object.sha}`);
-  const tree = await listTree(c, commit.tree.sha);
-  if (!tree.has(P.keyfile)) throw new Error('Ese depósito no tiene un cuaderno todavía.');
-  const list = [...tree].filter(([p]) => isOurs(p));
+  const r = await remoteTree(c);
+  if (!r || !r.tree.has(P.keyfile)) throw new Error('Ese depósito no tiene un cuaderno todavía.');
+  const kfData = await getBlob(c, r.tree.get(P.keyfile));
+  let kf = null;
+  try { kf = JSON.parse(C.utf8.dec(kfData)); } catch (e) {}
+  if (!kf || !kf.pw) throw new Error('La llave del cuaderno que está en GitHub no se puede leer.');
+  return { c, head: r.head, tree: r.tree, kf, kfData };
+}
+export async function restoreFinish(pre, raw, progress = () => {}) {
+  const { c, head, tree, kfData } = pre;
+  const dek = await C.importDek(raw);
+  await forget();
   await files.clear();
+  await storeCfg(c, dek); /* la conexión queda guardada desde ya, aunque la app se cierre antes de abrir */
+  const list = [...tree].filter(([p]) => isOurs(p) && p !== P.keyfile);
   let n = 0;
   await pool(list, 6, async ([path, sha]) => {
     const data = await getBlob(c, sha);
     await files.put({ path, data, dirty: false, rsha: sha, t: Date.now() });
     progress(`Trayendo páginas… ${++n} de ${list.length}`);
   });
-  await kv.set('syncHead', ref.object.sha);
-  pendingCfg = c;
-  return n;
+  await kv.set('syncHead', head);
+  await files.put({ path: P.keyfile, data: kfData, dirty: false, rsha: tree.get(P.keyfile), t: Date.now() });
+  return n + 1;
 }
 
 /* ---- copia de seguridad: un solo archivo, todo cifrado ---- */

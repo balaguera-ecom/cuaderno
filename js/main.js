@@ -8,7 +8,7 @@ import { clearThumbs } from './thumbs.js';
 import { toast, modal, closePop, $, sleep } from './ui.js';
 import * as V from './views.js';
 
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const NEWS = '1.3.1'; /* sube este número para mostrar «Novedades» una vez */
 const app = $('#app');
 const ctx = { T: null, version: VERSION, go, reload: () => render(), lock: () => doLock(), prefsChanged: loadPrefs };

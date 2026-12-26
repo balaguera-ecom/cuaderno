@@ -113,6 +113,8 @@ const KIND = { resumen: 'Resumen', plan: 'Plan', tareas: 'Pendientes', respuesta
 /* ---------- estado de GitHub ---------- */
 export function syncLine() {
   const s = sync.state;
+  if (!s.on && s.foreign) return `${I.cloud}<span class="err">En GitHub hay otro cuaderno: este ya no se guarda allí, para no mezclarlos. <a href="#/ajustes">Ver</a></span>`;
+  if (!s.on && s.lost) return `${I.cloud}<span>Este cuaderno estaba en GitHub, pero ya no se guarda allí. <a href="#/ajustes">Conectar otra vez</a></span>`;
   if (!s.on) return `${I.cloud}<span>Solo en este iPad. <a href="#/ajustes">Conectar GitHub</a></span>`;
   if (s.busy) return `<i class="spin"></i><span>Guardando en GitHub…</span>`;
   if (s.error) return `${I.cloud}<span class="err">${esc(s.error)}</span>`;
@@ -518,7 +520,9 @@ export async function settingsView(box, m, ctx) {
   const drawGh = () => {
     const s = sync.state;
     if (!s.on) {
-      gh.innerHTML = `<p class="mute">Guarda tus páginas cifradas en tu depósito privado <b>cuaderno-datos</b>. Así Claude puede leerlas desde el Mac y no se pierden si cambias de iPad.</p>
+      const note = s.foreign ? `<p class="msg">En <b>${esc(s.foreign)}</b> hay otro cuaderno. Para no mezclarlos, este ya no se guarda ahí. Puedes conectarlo a otro depósito privado.</p>`
+        : s.lost ? `<p><b>Este cuaderno estaba en GitHub.</b> Para seguir guardando ahí, pega otra vez tu llave de acceso y toca «Conectar».</p>` : '';
+      gh.innerHTML = `${note}<p class="mute">Guarda tus páginas cifradas en tu depósito privado <b>cuaderno-datos</b>. Así Claude puede leerlas desde el Mac y no se pierden si cambias de iPad.</p>
         <form class="ghf" autocomplete="off"><label class="lbl">Depósito</label><input class="inp" name="repo" value="${esc(sync.guessRepo() || 'balaguera-ecom/cuaderno-datos')}" autocapitalize="off" spellcheck="false">
         <label class="lbl">Llave de acceso (token)</label><input class="inp" name="tok" type="password" placeholder="github_pat_…" autocapitalize="off" spellcheck="false" autocomplete="off">
         <small class="hint">Créala en github.com → Settings → Developer settings → Fine-grained tokens. Solo con acceso a cuaderno-datos y permiso Contents: Read and write.</small>
@@ -527,7 +531,7 @@ export async function settingsView(box, m, ctx) {
         e.preventDefault();
         const f = e.target, msg = f.querySelector('.msg'), btn = f.querySelector('button');
         btn.disabled = true; btn.textContent = 'Conectando…'; msg.hidden = true;
-        try { await sync.connect(f.repo.value, f.tok.value); toast('Conectado con GitHub'); }
+        try { await sync.connect(f.repo.value, f.tok.value); if (sync.state.on) toast('Conectado con GitHub'); }
         catch (x) { msg.hidden = false; msg.textContent = x.message || 'No se pudo conectar'; btn.disabled = false; btn.textContent = 'Conectar'; }
       };
     } else {
